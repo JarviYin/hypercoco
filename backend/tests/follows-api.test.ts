@@ -49,6 +49,18 @@ vi.mock('../src/lib/db.js', () => ({
   },
 }));
 vi.mock('../src/lib/env.js', () => ({ env: mocks.env }));
+vi.mock('../src/lib/redis.js', () => ({
+  redis: {
+    get: vi.fn(async () => null),
+    mget: vi.fn(async () => []),
+    set: vi.fn(async () => 'OK'),
+    del: vi.fn(async () => 0),
+    eval: vi.fn(async () => 1),
+    smembers: vi.fn(async () => []),
+    sadd: vi.fn(async () => 0),
+    srem: vi.fn(async () => 0),
+  },
+}));
 vi.mock('../src/lib/events.js', () => ({ logEventOnce: mocks.logEventOnce }));
 vi.mock('../src/live-agent/readiness.js', () => ({
   getLiveReadiness: mocks.getLiveReadiness,

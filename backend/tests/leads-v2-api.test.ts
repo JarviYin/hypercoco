@@ -36,6 +36,17 @@ vi.mock('../src/leads/lead-meta.js', () => ({
   writeLeadMeta: vi.fn(),
   writeDisplayNames: vi.fn(),
 }));
+vi.mock('../src/lib/redis.js', () => ({
+  redis: {
+    get: vi.fn(async () => null),
+    mget: vi.fn(async () => []),
+    set: vi.fn(async () => 'OK'),
+    del: vi.fn(async () => 0),
+    smembers: vi.fn(async () => []),
+    sadd: vi.fn(async () => 0),
+    srem: vi.fn(async () => 0),
+  },
+}));
 vi.mock('../src/hyperliquid/account.js', () => ({
   getPositions: mocks.getPositions,
   getAccountSummary: mocks.getAccountSummary,
