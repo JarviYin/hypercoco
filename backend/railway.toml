@@ -1,0 +1,13 @@
+[build]
+builder = "NIXPACKS"
+# Nixpacks auto-runs `npm ci`; the buildCommand only needs the post-install
+# steps (Prisma client generation + TypeScript compile).
+buildCommand = "npm run db:generate && npm run build"
+
+[deploy]
+startCommand = "npm run db:migrate:deploy && npm start"
+healthcheckPath = "/health/deploy"
+healthcheckTimeout = 30
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 10
+numReplicas = 1

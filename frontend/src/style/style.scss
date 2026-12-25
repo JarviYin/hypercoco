@@ -1,0 +1,47 @@
+@use './terminal.scss';
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html, body {
+  height: 100%;
+  font-family: var(--hc-font-ui, "Inter", "Noto Sans SC", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  background: var(--hc-bg);
+  color: var(--hc-ink);
+  font-size: 14px;
+  line-height: 1.55;
+  letter-spacing: -0.006em;
+  font-feature-settings: "cv02" 1, "cv03" 1, "cv04" 1, "cv11" 1, "kern" 1;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+#app {
+  height: 100%;
+}
+
+.dark,
+html[data-theme='dark'] {
+  color-scheme: dark;
+}
+
+html[data-theme='light'],
+.app-container.rice-light {
+  color-scheme: light;
+}
+
+h1, h2, h3, h4 {
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+code, pre, .mono {
+  font-family: var(--hc-font-mono);
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}

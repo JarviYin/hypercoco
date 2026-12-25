@@ -1,0 +1,41 @@
+/* v2.0 / Beta 1.0.0 Kinetic Code-Terminal primitives */
+@keyframes hc-flash-up {
+  0% { background: color-mix(in srgb, var(--hc-up) 38%, transparent); color: var(--hc-up); }
+  100% { background: transparent; }
+}
+@keyframes hc-flash-down {
+  0% { background: color-mix(in srgb, var(--hc-down) 38%, transparent); color: var(--hc-down); }
+  100% { background: transparent; }
+}
+@keyframes hc-tick-up {
+  0% { background: color-mix(in srgb, var(--hc-accent) 34%, transparent); color: var(--hc-up); }
+  100% { background: transparent; }
+}
+@keyframes hc-tick-down {
+  0% { background: color-mix(in srgb, var(--hc-down) 34%, transparent); color: var(--hc-down); }
+  100% { background: transparent; }
+}
+@keyframes hc-pulse {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, var(--hc-up) 50%, transparent); }
+  50% { opacity: 0.55; box-shadow: 0 0 0 4px transparent; }
+}
+@keyframes hc-caret { 50% { opacity: 0; } }
+
+.hc-flash-up { animation: hc-flash-up 420ms ease-out; }
+.hc-flash-down { animation: hc-flash-down 420ms ease-out; }
+.hc-tick-up { animation: hc-tick-up 480ms ease-out; }
+.hc-tick-down { animation: hc-tick-down 480ms ease-out; }
+
+.hc-grid-bg {
+  background-image:
+    linear-gradient(var(--hc-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--hc-line) 1px, transparent 1px);
+  background-size: 32px 32px;
+  background-position: -1px -1px;
+}
+
+.hc-caret::after { content: '_'; color: var(--hc-accent); animation: hc-caret 1s steps(1) infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .hc-flash-up, .hc-flash-down, .hc-tick-up, .hc-tick-down, .hc-caret::after { animation: none; }
+}

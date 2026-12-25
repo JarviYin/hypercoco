@@ -1,0 +1,1117 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// User — wallet-based identity. One row per Hyperliquid address.
+// ============================================================
+model User {
+  id      String @id @default(cuid())
+  address String @unique
+
+  // HyperCoco Agent Wallet key blob — app-layer AES-256-GCM (see lib/crypto.ts),
+  // used for signing copy trades and AI Pro actions. NOT AWS KMS despite the
+  // legacy column name `agentKmsKeyId`.
+  agentAddress    String?   @unique
+  agentKmsKeyId   String?
+  agentApprovedAt DateTime?
+
+  // Legacy rollout marker retained for schema compatibility. Live execution no
+  // longer depends on this field; every order still requires confirmation and
+  // re-checks funding, exchange permissions, policy and operator readiness.
+  liveTradingEnabledAt DateTime?
+
+  // approveBuilderFee state
+  builderApproved   Boolean   @default(false)
+  builderMaxFeeBps  Int?
+  builderApprovedAt DateTime?
+
+  // User preferences (Binance AI Pro USER.md style — feeds prompt context)
+  riskPreference        String? // aggressive / balanced / conservative
+  maxLeverage           Int?
+  dailyLossLimitUsdc    Decimal? @db.Decimal(20, 4)
+  favoriteCoins         String[] @default([])
+  copyTradingPreference Json? // { mode: "smart_money" | "ai" | "manual", autoFollow: false, ... }
+
+  // Referral: who invited this user (their wallet address, lowercase). Set ONCE
+  // on first attributed signup (?ref=...), then immutable. The referrer earns a
+  // rebate on this user's builder fees (see Rebate).
+  referredBy String?
+  referredAt DateTime?
+
+  // Short (5-char) shareable invite code for THIS user — what they put in
+  // ?ref=<code> links. Generated lazily on first use. referredBy still stores the
+  // resolved referrer ADDRESS (the rebate ledger keys on address), so this is only
+  // the human-shareable handle that bind resolves back to an address.
+  referralCode String? @unique
+
+  // Communication channels
+  telegramChatId String? @unique
+  timezone       String  @default("Asia/Shanghai")
+  // UI / message language ('en' | 'zh'). NULLABLE on purpose: existing/unset
+  // users fall through to their live Telegram language_code (so CN testers stay
+  // Chinese), and only an explicit bind stores a value. Default funnel language
+  // when nothing is known is 'en' (resolved in code, not the column).
+  locale         String?
+
+  // Daily macro/news feed — per-user cadence in hours (4 | 12 | 24; null = off).
+  // lastFeedAt is the interval cursor (when we last sent this user a feed).
+  feedIntervalHours Int?
+  lastFeedAt        DateTime?
+
+  // Activation/funnel timestamps (set once, for cohort + funnel metrics).
+  lastLoginAt                DateTime?
+  embeddedIdentityVerifiedAt DateTime?
+  firstDepositAt             DateTime?
+  fundedAt                   DateTime? // first time perp equity crossed the "funded" threshold
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  follows               Follow[]
+  fills                 UserFill[]
+  aiProSubscription     AiProSubscription?
+  watchlist             Watchlist[]
+  events                Event[]
+  equitySnapshots       UserEquitySnapshot[]
+  competitionEntries    CompetitionEntry[]
+  apiKeys               ApiKey[]
+  modelCredentials      ModelCredential[]
+  agentDecisions        AgentDecision[]
+  agentPaperReceipts    AgentPaperReceipt[]
+  communityArtifacts    CommunityArtifact[]
+  communityForks        CommunityFork[]
+  communityReviews      CommunityReview[]
+  creditAccount         CreditAccount?
+  creditPurchases       CreditPurchase[]
+  gaslessDepositIntents GaslessDepositIntent[]
+  tradeExecutions       TradeExecution[]
+  researchRuns          ResearchRun[]
+
+  @@index([address])
+  @@index([telegramChatId])
+  @@index([referredBy])
+}
+
+// User-owned model credentials. The plaintext key is validated once, encrypted
+// with AES-256-GCM before persistence, and never returned by the API.
+model ModelCredential {
+  id           String   @id @default(cuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider     String
+  encryptedKey String
+  keyHint      String
+  label        String?
+  validatedAt  DateTime
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([userId, provider])
+  @@index([userId])
+}
+
+// Server-issued Agent output. Community publishing references this record
+// instead of trusting a decision card submitted by the browser.
+model AgentDecision {
+  id         String   @id
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  card       Json
+  createdAt  DateTime
+  recordedAt DateTime @default(now())
+
+  paperReceipts      AgentPaperReceipt[]
+  artifact           CommunityArtifact?
+  creditReservations CreditReservation[]
+  agentUsages        AgentUsage[]
+  tradeExecutions    TradeExecution[]
+  researchRuns       ResearchRun[]
+
+  @@index([userId, createdAt])
+}
+
+// ============================================================
+// Hybrid Credits — server-authoritative, append-only micro-unit ledger.
+// 1 credit = 1,000,000 microcredits. Amounts are BigInt so accounting never
+// depends on floating-point arithmetic. Credits are an inference allowance;
+// they are separate from trading collateral and builder fees.
+// ============================================================
+model CreditAccount {
+  id             String   @id @default(cuid())
+  userId         String   @unique
+  user           User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  availableMicro BigInt   @default(0) @db.BigInt
+  reservedMicro  BigInt   @default(0) @db.BigInt
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  ledgerEntries  CreditLedgerEntry[]
+  reservations   CreditReservation[]
+  usages         AgentUsage[]
+  purchases      CreditPurchase[]
+  sponsorCharges SponsorCreditCharge[]
+}
+
+// Immutable audit record. The migration installs a database trigger that
+// rejects UPDATE and DELETE in addition to the application never issuing them.
+model CreditLedgerEntry {
+  id                  String        @id @default(cuid())
+  accountId           String
+  account             CreditAccount @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  idempotencyKey      String        @unique
+  type                String
+  availableDeltaMicro BigInt        @db.BigInt
+  reservedDeltaMicro  BigInt        @db.BigInt
+  referenceType       String
+  referenceId         String
+  metadata            Json?
+  createdAt           DateTime      @default(now())
+
+  @@index([accountId, createdAt])
+  @@index([referenceType, referenceId])
+}
+
+model CreditReservation {
+  id                     String         @id @default(cuid())
+  accountId              String
+  account                CreditAccount  @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  decisionId             String?
+  decision               AgentDecision? @relation(fields: [decisionId], references: [id], onDelete: SetNull)
+  agentRunId             String         @unique
+  amountMicro            BigInt         @db.BigInt
+  chargedMicro           BigInt         @default(0) @db.BigInt
+  status                 String         @default("reserved")
+  reserveIdempotencyKey  String         @unique
+  terminalIdempotencyKey String?        @unique
+  metadata               Json?
+  createdAt              DateTime       @default(now())
+  updatedAt              DateTime       @updatedAt
+  settledAt              DateTime?
+  releasedAt             DateTime?
+
+  usage                AgentUsage?
+  sponsorCharge        SponsorCreditCharge?
+  gaslessDepositIntent GaslessDepositIntent?
+
+  @@index([accountId, status, createdAt])
+  @@index([decisionId])
+}
+
+model AgentUsage {
+  id            String            @id @default(cuid())
+  accountId     String
+  account       CreditAccount     @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  reservationId String            @unique
+  reservation   CreditReservation @relation(fields: [reservationId], references: [id], onDelete: Restrict)
+  decisionId    String?
+  decision      AgentDecision?    @relation(fields: [decisionId], references: [id], onDelete: SetNull)
+  agentRunId    String            @unique
+  provider      String
+  model         String
+  inputTokens   Int               @default(0)
+  outputTokens  Int               @default(0)
+  costMicro     BigInt            @default(0) @db.BigInt
+  priceMicro    BigInt            @db.BigInt
+  metadata      Json?
+  createdAt     DateTime          @default(now())
+
+  @@index([accountId, createdAt])
+  @@index([decisionId])
+  @@index([provider, model])
+}
+
+// A Credits charge for a network-fee sponsorship. This is deliberately
+// separate from AgentUsage: paying Arbitrum gas is not model inference.
+model SponsorCreditCharge {
+  id                String               @id @default(cuid())
+  accountId         String
+  account           CreditAccount        @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  reservationId     String               @unique
+  reservation       CreditReservation    @relation(fields: [reservationId], references: [id], onDelete: Restrict)
+  intentId          String               @unique
+  intent            GaslessDepositIntent @relation(fields: [intentId], references: [id], onDelete: Restrict)
+  amountMicro       BigInt               @db.BigInt
+  chainId           Int
+  txHash            String
+  gasUsed           BigInt               @db.BigInt
+  effectiveGasPrice BigInt               @db.BigInt
+  createdAt         DateTime             @default(now())
+
+  @@index([accountId, createdAt])
+  @@index([txHash])
+}
+
+// Durable, user-bound gas-sponsored Hyperliquid deposit. Database CHECKs make
+// activeUserId a unique non-terminal lease and bind first-free/reservation
+// accounting to the durable User.id. A migration trigger freezes identity,
+// permit and fee fields, validates status transitions, rejects DELETE, and
+// makes terminal rows immutable audit evidence.
+model GaslessDepositIntent {
+  id                    String             @id @default(cuid())
+  userId                String
+  user                  User               @relation(fields: [userId], references: [id], onDelete: Restrict)
+  requestId             String
+  activeUserId          String?            @unique
+  freeClaimUserId       String?            @unique
+  reservationId         String?            @unique
+  reservation           CreditReservation? @relation(fields: [reservationId], references: [id], onDelete: Restrict)
+  owner                 String
+  chainId               Int
+  tokenAddress          String
+  bridgeAddress         String
+  amountAtomic          BigInt             @db.BigInt
+  permitNonce           String
+  permitDeadline        BigInt             @db.BigInt
+  typedDataHash         String             @unique
+  status                String             @default("awaiting_signature")
+  firstFree             Boolean
+  reservedCredits       Int                @default(0)
+  chargeCredits         Int                @default(0)
+  signatureHash         String?            @unique
+  submitIdempotencyKey  String?            @unique
+  calldataHash          String?
+  relayerAddress        String?
+  relayerNonce          BigInt?            @db.BigInt
+  txHash                String?            @unique
+  failureCode           String?
+  safeToRetry           Boolean            @default(false)
+  retryReconciledAt     DateTime?
+  retryProofCode        String?
+  observedFromMs        BigInt             @db.BigInt
+  expiresAt             DateTime
+  submittedAt           DateTime?
+  arbitrumConfirmedAt   DateTime?
+  hyperliquidCreditedAt DateTime?
+  hyperliquidLedgerHash String?            @unique
+  hyperliquidLedgerTime BigInt?            @db.BigInt
+  receiptBlock          BigInt?            @db.BigInt
+  gasUsed               BigInt?            @db.BigInt
+  effectiveGasPrice     BigInt?            @db.BigInt
+  createdAt             DateTime           @default(now())
+  updatedAt             DateTime           @updatedAt
+
+  sponsorCharge SponsorCreditCharge?
+
+  @@unique([userId, requestId])
+  @@unique([chainId, owner, permitNonce])
+  @@unique([chainId, relayerAddress, relayerNonce])
+  @@index([userId, createdAt])
+  @@index([status, expiresAt])
+  @@index([status, submittedAt])
+}
+
+// Provider-neutral purchase state. Creating this row never grants Credits;
+// only a verified, exact-amount payment event may append a purchase ledger
+// entry and transition it to paid.
+model CreditPurchase {
+  id                 String         @id @default(cuid())
+  userId             String
+  user               User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+  accountId          String?
+  account            CreditAccount? @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  provider           String
+  providerOrderId    String?
+  packageId          String
+  currency           String
+  amountAtomic       BigInt         @db.BigInt
+  creditMicro        BigInt         @db.BigInt
+  status             String         @default("pending")
+  manualReviewReason String?
+  idempotencyKey     String         @unique
+  checkoutUrl        String?
+  metadata           Json?
+  expiresAt          DateTime?
+  paidAt             DateTime?
+  refundedAt         DateTime?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  events CreditPaymentEvent[]
+
+  @@unique([provider, providerOrderId])
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+}
+
+model CreditPaymentEvent {
+  id              String         @id @default(cuid())
+  purchaseId      String
+  purchase        CreditPurchase @relation(fields: [purchaseId], references: [id], onDelete: Restrict)
+  provider        String
+  providerEventId String
+  providerOrderId String
+  status          String
+  currency        String
+  amountAtomic    BigInt         @db.BigInt
+  network         String?
+  txHash          String?
+  payloadHash     String
+  occurredAt      DateTime
+  createdAt       DateTime       @default(now())
+
+  @@unique([provider, providerEventId])
+  @@index([purchaseId, createdAt])
+}
+
+// Durable research execution and event log. requestId is user-scoped so an
+// HTTP retry can replay one run without allowing cross-user discovery.
+model ResearchRun {
+  id           String         @id @default(cuid())
+  userId       String
+  user         User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+  requestId    String
+  promptHash   String
+  status       String         @default("running")
+  resultId     String?
+  result       AgentDecision? @relation(fields: [resultId], references: [id], onDelete: Restrict)
+  errorCode    String?
+  nextSequence Int            @default(1)
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+  completedAt  DateTime?
+
+  events ResearchRunEvent[]
+
+  @@unique([userId, requestId])
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@index([resultId])
+}
+
+// Append-only replay log used by SSE Last-Event-ID. Sequence allocation is a
+// transactionally incremented per-run counter, not process memory.
+model ResearchRunEvent {
+  id         String      @id @default(cuid())
+  runId      String
+  run        ResearchRun @relation(fields: [runId], references: [id], onDelete: Restrict)
+  sequence   Int
+  type       String
+  phase      String
+  status     String
+  payload    Json
+  occurredAt DateTime    @default(now())
+
+  @@unique([runId, sequence])
+  @@index([runId, sequence])
+}
+
+// Durable live/paper execution audit boundary. Live APIs are intentionally not
+// enabled by this schema alone; the execution service owns state transitions.
+model TradeExecution {
+  id          String         @id @default(cuid())
+  userId      String
+  user        User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+  decisionId  String?
+  decision    AgentDecision? @relation(fields: [decisionId], references: [id], onDelete: SetNull)
+  planId      String         @unique
+  requestHash String         @unique
+  cloid       String?        @unique
+  status      String         @default("prepared")
+  simulated   Boolean        @default(true)
+  request     Json
+  response    Json?
+  submittedAt DateTime?
+  acceptedAt  DateTime?
+  filledAt    DateTime?
+  failedAt    DateTime?
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  @@index([userId, createdAt])
+  @@index([decisionId])
+  @@index([status, createdAt])
+}
+
+model AgentPaperReceipt {
+  id         String        @id
+  userId     String
+  user       User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  decisionId String
+  decision   AgentDecision @relation(fields: [decisionId], references: [id], onDelete: Cascade)
+  receipt    Json
+  createdAt  DateTime
+  recordedAt DateTime      @default(now())
+
+  @@index([userId, createdAt])
+  @@index([decisionId])
+}
+
+// Public research artifacts contain only an auditable decision card and an
+// optional simulated receipt. Wallet identifiers, model credentials and live
+// execution details never enter this table.
+model CommunityArtifact {
+  id                String        @id @default(cuid())
+  userId            String
+  user              User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  decisionId        String        @unique
+  decision          AgentDecision @relation(fields: [decisionId], references: [id], onDelete: Restrict)
+  prompt            String
+  symbol            String
+  referencePrice    Decimal       @db.Decimal(30, 10)
+  stance            String
+  confidence        Int
+  horizon           String
+  thesis            String
+  evidence          Json
+  invalidation      String
+  risks             Json
+  provider          String
+  model             String
+  dataMode          String
+  decisionCreatedAt DateTime
+  receipt           Json?
+  publishedAt       DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  forks   CommunityFork[]
+  reviews CommunityReview[]
+
+  @@unique([userId, decisionId])
+  @@index([publishedAt])
+  @@index([symbol, stance])
+}
+
+model CommunityFork {
+  id         String            @id @default(cuid())
+  artifactId String
+  artifact   CommunityArtifact @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt  DateTime          @default(now())
+
+  @@unique([artifactId, userId])
+  @@index([userId, createdAt])
+}
+
+model CommunityReview {
+  id         String            @id @default(cuid())
+  artifactId String
+  artifact   CommunityArtifact @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  verdict    String
+  note       String?
+  createdAt  DateTime          @default(now())
+  updatedAt  DateTime          @updatedAt
+
+  @@unique([artifactId, userId])
+  @@index([userId, createdAt])
+}
+
+// ============================================================
+// ApiKey — machine-to-machine credential for agent-facing access
+// (to-agent "HL trading Stripe" Phase 0). A user mints a key from the web
+// (shown ONCE) and hands it to their own / an authorized agent. requireApiKey
+// resolves `Authorization: Bearer <key>` back to the owner's address, so the
+// agent trades on the owner's already-funded HL account via the owner's
+// (AES-256-GCM encrypted) agent wallet. Scope is trade-only — the HL agent model can't withdraw.
+//
+// Storage: we store sha256(key), NOT scrypt. The key is a 256-bit random
+// secret (not a low-entropy password), so a single deterministic hash is both
+// O(1)-lookupable AND irreversible on DB leak; scrypt's salted slow-hashing
+// would only prevent O(1) lookup while buying no extra security here. `prefix`
+// is the first display-safe chars for the management UI list.
+// ============================================================
+model ApiKey {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  prefix     String
+  tokenHash  String    @unique
+  name       String
+  lastUsedAt DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([userId])
+}
+
+// ============================================================
+// LoopAction — the growth-loop ledger (闭环账本). One row per action the
+// founder's agent team proposes or executes. This is the loop's MEMORY:
+// proposals pre-register a target metric + expected delta, founder decisions
+// land via TG inline buttons (采纳/否决/稍后), auto-workers record what they
+// shipped, and the weekly growth-loop report reads the table back to verify
+// whether shipped actions actually moved their metric.
+// ============================================================
+model LoopAction {
+  id     String @id @default(cuid())
+  source String // pm-agent | ceo-orchestrator | onboarding-nudge | growth-agent | dev-agent | qa-agent | founder
+
+  action     String // imperative one-liner: what to do
+  hypothesis String? // why: problem + root-cause hypothesis
+
+  // Pre-registered measurement contract. targetMetric is a loop-ledger METRICS
+  // key (e.g. funnel.connectPct); null = narrative action, not machine-measurable.
+  targetMetric  String?
+  baselineValue Float?
+  expectedDelta String? // human-readable expectation, e.g. "1.4% → 5%"
+
+  // proposed → (approved | rejected | deferred | expired); approved/shipped
+  // rows with a targetMetric get outcomeValue + status=measured by the weekly review.
+  status       String    @default("proposed")
+  outcomeValue Float?
+  outcomeNote  String?
+  decidedAt    DateTime?
+  shippedAt    DateTime?
+  measuredAt   DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, createdAt])
+  @@index([source, createdAt])
+}
+
+// ============================================================
+// AgentPolicy — weekly evolved prompt/strategy slot (NOT source rewrites).
+// Only growth / pm / ceo read this. One active version per agent; founder
+// can roll back to the previous superseded row from the Monday TG report.
+// ============================================================
+model AgentPolicy {
+  id             String   @id @default(cuid())
+  agentId        String // growth | pm | ceo
+  version        Int
+  status         String // active | superseded | rolled_back
+  promptAddendum String
+  metricBias     String?
+  rationale      String
+  evolvedFrom    String[]
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([agentId, version])
+  @@index([agentId, status])
+}
+
+// ============================================================
+// DevTicket — PM mini-PRD handed to Dev (steps only, no codegen) then QA.
+// WIP=1: at most one ticket in ticketed | in_progress | qa at a time.
+// ============================================================
+model DevTicket {
+  id           String    @id @default(cuid())
+  loopActionId String    @unique
+  title        String
+  problem      String
+  proposal     String
+  outOfScope   String
+  surface      String // frontend | backend | both | none
+  acceptance   String[]
+  steps        String[]
+  riskFlags    String[]
+  estimate     String
+  dependsOn    String
+  status       String // proposed | ticketed | in_progress | qa | done | bounced
+  bounceNote   String?
+  ticketedAt   DateTime?
+  qaAt         DateTime?
+  doneAt       DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([status, createdAt])
+}
+
+// ============================================================
+// Event — append-only product-analytics log (AARRR funnel + attribution).
+// Frontend emits visitor/ref_click/connect via POST /api/events; the backend
+// emits sign_in/onboard_complete/funded/first_follow/first_copy. The
+// anonymousId <-> address join makes ?ref click->signup attributable.
+// ============================================================
+model Event {
+  id          String   @id @default(cuid())
+  type        String // visitor | ref_click | connect | sign_in | onboard_complete | funded | first_follow | first_copy | churn | x_post | quest_verify
+  anonymousId String?
+  address     String?
+  userId      String?
+  user        User?    @relation(fields: [userId], references: [id])
+  refCode     String?
+  utmSource   String?
+  utmMedium   String?
+  utmCampaign String?
+  properties  Json?
+  createdAt   DateTime @default(now())
+
+  @@index([type, createdAt])
+  @@index([address])
+  @@index([anonymousId])
+}
+
+// ============================================================
+// UserEquitySnapshot — periodic per-user equity (powers Active Funded Trader
+// counts, funded-threshold detection, cohort retention). Written by the
+// equity-snapshot worker.
+// ============================================================
+model UserEquitySnapshot {
+  id            String   @id @default(cuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id])
+  perpEquityUsd Decimal  @db.Decimal(20, 4)
+  spotEquityUsd Decimal? @db.Decimal(20, 4)
+  capturedAt    DateTime @default(now())
+
+  @@index([userId, capturedAt])
+}
+
+// ============================================================
+// Rebate — referral earnings ledger. One row per referee fill that carried a
+// HyperCoco builder fee. The referrer earns REBATE_RATE (50%) of that builder
+// fee. fillTid is the HL fill id, unique → the rebate-sync worker is idempotent
+// (re-scanning the same fills never double-credits).
+// ============================================================
+model Rebate {
+  id              String   @id @default(cuid())
+  referrerAddress String // who earns the rebate (the inviter), lowercase
+  refereeAddress  String // whose trade generated it (the invited user), lowercase
+  // HL fill tids are unique only per-user, so the dedup key must be scoped to
+  // the referee — a global @unique dropped a fill that shared a tid across users.
+  fillTid         String // HL fill tid
+  coin            String
+  builderFeeUsd   Decimal  @db.Decimal(20, 8) // builder fee the referee paid HyperCoco on this fill
+  rebateUsd       Decimal  @db.Decimal(20, 8) // = builderFeeUsd * REBATE_RATE
+  filledAt        DateTime
+  createdAt       DateTime @default(now())
+
+  // Payout tracking (split accrued vs paid → Payout Liability = sum where paidAt is null).
+  paidAt     DateTime?
+  paidTxHash String?
+
+  @@unique([refereeAddress, fillTid])
+  @@index([referrerAddress])
+  @@index([refereeAddress])
+  @@index([paidAt])
+}
+
+// ============================================================
+// Watchlist — Telegram-pushed alerts for any HL address the user
+// wants to keep eyes on (their own or someone else's). Backed by a
+// 5-min scheduler job that compares live margin/liq state against
+// thresholds.
+// ============================================================
+model Watchlist {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id])
+
+  watchedAddress String // 0x... (lowercase)
+  label          String? // friendly name, e.g. "麻吉大哥"
+
+  // Alert thresholds (null = that alert type disabled)
+  marginRatioThreshold Decimal? @db.Decimal(6, 4) // alert when usage > x (0.0–1.0)
+  liqDistanceThreshold Decimal? @db.Decimal(6, 4) // alert when (|mark−liq|/mark) < x
+
+  // Per-watch cooldown so we don't spam during a sustained breach
+  lastAlertAt   DateTime?
+  lastAlertKind String? // 'margin' | 'liq' | 'liquidated'
+
+  enabled   Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, watchedAddress])
+  @@index([userId, enabled])
+  @@index([enabled])
+}
+
+// ============================================================
+// SmartMoney — addresses surfaced from third-party trackers
+// (hydromancer / hyperscreener / etc). Used as Lead Traders.
+// ============================================================
+model SmartMoney {
+  id      String @id @default(cuid())
+  address String @unique
+  source  String // hypertracker / hydromancer / hyperscreener / manual
+
+  // HyperTracker direct fields
+  htRank            Int?
+  cohort            String? // money_printer / smart_money / grinder / whale / etc.
+  walletAgeAt       DateTime?
+  perpEquity        Decimal?  @db.Decimal(20, 4)
+  openValue         Decimal?  @db.Decimal(20, 4)
+  bias              Decimal?  @db.Decimal(10, 4) // positive = long-biased, negative = short
+  pnlDay            Decimal?  @db.Decimal(20, 4)
+  pnlWeek           Decimal?  @db.Decimal(20, 4)
+  pnlMonth          Decimal?  @db.Decimal(20, 4)
+  pnlAllTime        Decimal?  @db.Decimal(20, 4)
+  volumeDay         Decimal?  @db.Decimal(20, 4)
+  volumeWeek        Decimal?  @db.Decimal(20, 4)
+  volumeMonth       Decimal?  @db.Decimal(20, 4)
+  volumeAllTime     Decimal?  @db.Decimal(20, 4)
+  pnlPercentAllTime Decimal?  @db.Decimal(10, 4)
+
+  // Derived / future-computed metrics (TODO V1.5: compute from HL fills)
+  winRate30d     Decimal? @db.Decimal(6, 4)
+  sharpe30d      Decimal? @db.Decimal(10, 4)
+  maxDrawdown30d Decimal? @db.Decimal(6, 4)
+
+  isActive            Boolean   @default(true)
+  lastSyncedAt        DateTime?
+  specialtiesSyncedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  follows     Follow[]
+  specialties TraderSpecialty[]
+
+  @@index([source, isActive])
+  @@index([cohort])
+  @@index([htRank])
+  @@index([pnlAllTime])
+}
+
+// ============================================================
+// Follow — user's subscription to a SmartMoney address.
+// ============================================================
+model Follow {
+  id           String     @id @default(cuid())
+  userId       String
+  user         User       @relation(fields: [userId], references: [id])
+  smartMoneyId String
+  smartMoney   SmartMoney @relation(fields: [smartMoneyId], references: [id])
+
+  notionalRatio Decimal  @db.Decimal(6, 4) // 0.0000 - 1.0000
+  maxLeverage   Int
+  takeProfitPct Decimal? @db.Decimal(6, 4)
+  stopLossPct   Decimal? @db.Decimal(6, 4)
+  enabled       Boolean  @default(true)
+
+  // Lifecycle state is deliberately separate from `enabled`: pausing stops
+  // new risk while still allowing the copy engine to mirror reductions.
+  // Legacy rows with no explicit lifecycle state are treated as active.
+  state                   String    @default("active") // active / paused / close_requested / stopped
+  pausedAt                DateTime?
+  authorizationRevision   Int       @default(1)
+  closeRequestId          String?   @unique
+  closeManagedRequestedAt DateTime?
+  closeManagedCompletedAt DateTime?
+  // Durable progress for an asynchronous "stop and close" request. These
+  // fields describe positions reconstructed from this Follow's fill ledger.
+  // Ambiguous ownership is blocked; an aggregate exchange net position alone
+  // can never prove that same-symbol exposure was opened manually or by copy.
+  closeManagedStatus             String    @default("requested") // requested / processing / blocked / failed / completed
+  closeManagedAttemptCount       Int       @default(0)
+  closeManagedLastAttemptAt      DateTime?
+  closeManagedLeaseToken         String?
+  closeManagedLeaseExpiresAt     DateTime?
+  closeManagedBlockedAt          DateTime?
+  closeManagedBlockerCode        String?
+  closeManagedErrorMessage       String?
+  closeManagedRemainingPositions Json?
+
+  // Explicit, versioned consent for unattended real-money copy execution.
+  // Legacy simulation follows remain null and can never become live merely
+  // because an operator changes COPY_ENGINE_MODE.
+  liveAuthorizedAt         DateTime?
+  liveAuthorizationVersion Int?
+
+  // V2 freezes a theme's exact symbol set at consent time. V1 rows remain
+  // null and preserve whole-account behavior.
+  scopeType           String?
+  scopeKey            String?
+  scopeSymbols        Json?
+  scopeCatalogVersion String?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  stoppedAt DateTime?
+
+  copyTrades    CopyTrade[]
+  shadowSignals CopyShadowSignal[]
+
+  @@unique([userId, smartMoneyId])
+  @@index([enabled])
+}
+
+// Theme-level, evidence-derived performance. These rows separate how often a
+// wallet trades a theme from whether it has actually performed well in it.
+model TraderSpecialty {
+  id           String     @id @default(cuid())
+  smartMoneyId String
+  smartMoney   SmartMoney @relation(fields: [smartMoneyId], references: [id], onDelete: Cascade)
+
+  themeKey       String
+  catalogVersion String
+  status         String // qualified / observing / insufficient
+  score          Int
+  confidence     Int
+
+  realizedPnl90d        Decimal  @db.Decimal(20, 4)
+  grossProfit90d        Decimal  @db.Decimal(20, 4)
+  grossLoss90d          Decimal  @db.Decimal(20, 4)
+  profitFactor          Decimal? @db.Decimal(12, 4)
+  winRate90d            Decimal  @db.Decimal(8, 6)
+  payoffRatio90d        Decimal? @db.Decimal(12, 4)
+  maxDrawdownUsd90d     Decimal  @db.Decimal(20, 4)
+  activeDays90d         Int
+  closedTrades90d       Int
+  avgHoldingMinutes     Int?
+  avgLeverage           Decimal? @db.Decimal(8, 4)
+  longBias90d           Decimal? @db.Decimal(8, 6)
+  themeVolumeUsd90d     Decimal  @db.Decimal(24, 4)
+  themeVolumeShare90d   Decimal  @db.Decimal(8, 6)
+  weeklyConsistency90d  Decimal  @db.Decimal(8, 6)
+  sampledFills          Int
+  partialSample         Boolean  @default(false)
+  currentThemePositions Json?
+  lastSyncedAt          DateTime
+
+  // Trusted-metrics v2. Legacy rows remain visible for diagnostics but are
+  // never eligible for new live-copy authorization.
+  metricVersion      String    @default("legacy")
+  scoreStatus        String    @default("legacy") // eligible / observing / insufficient / anomaly / legacy
+  netRealizedPnl90d  Decimal   @default(0) @db.Decimal(20, 4)
+  fees90d            Decimal   @default(0) @db.Decimal(20, 4)
+  roundTripTrades90d Int       @default(0)
+  coverageFrom       DateTime?
+  coverageTo         DateTime?
+  positionSnapshotAt DateTime?
+  sourceMetadata     Json?
+  performanceSeries  Json?
+  assetContributions Json?
+  recentRoundTrips   Json?
+  agentDiligence     Json?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([smartMoneyId, themeKey])
+  @@index([themeKey, status, score])
+  @@index([themeKey, scoreStatus, score])
+  @@index([lastSyncedAt])
+}
+
+// ============================================================
+// CopyTrade — one row per attempted "3-action atomic package"
+// (updateLeverage + order + reduceOnly stop-loss).
+// ============================================================
+model CopyTrade {
+  id       String @id @default(cuid())
+  followId String
+  follow   Follow @relation(fields: [followId], references: [id])
+
+  triggerOid  String // SmartMoney's order id we are mirroring
+  triggerType String // open / close / modify
+  coin        String
+  side        String // long / short
+
+  leverageActionStatus String // pending / ok / failed / skipped
+  orderActionStatus    String
+  stopLossActionStatus String
+
+  copyOid           String? // our order id on HL
+  errorMessage      String?
+  // Execution audit values are nullable until Hyperliquid returns authoritative
+  // fill/accounting data. Planned values are kept distinct from actual fills.
+  expectedPrice     Decimal?  @db.Decimal(30, 10)
+  fillPrice         Decimal?  @db.Decimal(30, 10)
+  feeUsd            Decimal?  @db.Decimal(20, 4)
+  slippageUsd       Decimal?  @db.Decimal(20, 4)
+  realizedPnlUsd    Decimal?  @db.Decimal(20, 4)
+  unrealizedPnlUsd  Decimal?  @db.Decimal(20, 4)
+  netPnlUsd         Decimal?  @db.Decimal(20, 4)
+  reasonCode        String?
+  requestId         String?
+  submittedAt       DateTime?
+  filledNotionalUsd Decimal?  @db.Decimal(20, 4) // routed volume attributed to this copy (pre-UserFill estimate)
+  filledSizeCoin    Decimal?  @db.Decimal(30, 10)
+  // Stable lead-change identity plus the durable execution ledger link. Both
+  // are nullable so historical rows remain valid during the migration.
+  eventKey          String?   @unique
+  executionId       String?   @unique
+
+  triggeredAt DateTime
+  executedAt  DateTime?
+
+  @@index([followId, triggeredAt])
+  @@index([followId, orderActionStatus])
+  @@index([triggerOid])
+}
+
+// ============================================================
+// CopyShadowSignal — SHADOW-mode record of what a copy order WOULD
+// have been, without placing it. Validates the sizing/diff logic
+// against real lead moves for 1-2 weeks before flipping to live
+// (hypii Rule 5: money-handling staged rollout). One row per
+// detected lead position change × following user.
+// ============================================================
+model CopyShadowSignal {
+  id       String @id @default(cuid())
+  followId String
+  follow   Follow @relation(fields: [followId], references: [id])
+
+  leadAddress String
+  coin        String
+  changeType  String // open / increase / decrease / close / flip
+  side        String // long / short
+
+  leadFraction      Decimal @db.Decimal(12, 6) // lead notional / lead equity
+  leadNotionalUsd   Decimal @db.Decimal(20, 4)
+  followerEquityUsd Decimal @db.Decimal(20, 4)
+
+  // What we WOULD have placed:
+  targetNotionalUsd Decimal @db.Decimal(20, 4)
+  targetLeverage    Int
+  capped            Boolean @default(false)
+  notionalRatio     Decimal @db.Decimal(6, 4)
+  skipped           Boolean @default(false) // true when sizing said shouldCopy=false
+  reason            String
+
+  computedAt DateTime @default(now())
+
+  @@index([followId, computedAt])
+  @@index([leadAddress])
+}
+
+// ============================================================
+// AI Pro — paid subscription for HyperCoco-hosted AI assistant.
+// ============================================================
+model AiProSubscription {
+  id     String @id @default(cuid())
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id])
+
+  plan           String // basic / pro
+  status         String // active / paused / canceled / past_due
+  monthlyCredits Int    @default(0)
+
+  startedAt  DateTime  @default(now())
+  expiresAt  DateTime
+  canceledAt DateTime?
+
+  conversations AiProConversation[]
+
+  @@index([status])
+}
+
+model AiProConversation {
+  id             String            @id @default(cuid())
+  subscriptionId String
+  subscription   AiProSubscription @relation(fields: [subscriptionId], references: [id])
+
+  messages    Json // [{ role, content, ts }]
+  modelsUsed  Json // { claude: n, deepseek: n, kimi: n }
+  creditsCost Int  @default(0)
+
+  createdAt DateTime @default(now())
+
+  @@index([subscriptionId, createdAt])
+}
+
+// ============================================================
+// UserFill — every fill we observe for a user (audit + revenue).
+// ============================================================
+model UserFill {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id])
+
+  // HL fill tids are only unique WITHIN a user's fill stream, so dedup must be
+  // user-scoped — a global @unique silently dropped a 2nd user's same-tid fill.
+  hlFillTid  String
+  coin       String
+  side       String
+  size       Decimal  @db.Decimal(20, 8)
+  price      Decimal  @db.Decimal(20, 8)
+  fee        Decimal  @db.Decimal(20, 8)
+  builderFee Decimal? @db.Decimal(20, 8)
+  source     String // copy_trade / ai_pro / manual
+
+  filledAt  DateTime
+  createdAt DateTime @default(now())
+
+  @@unique([userId, hlFillTid])
+  @@index([userId, filledAt])
+  @@index([source])
+}
+
+// ============================================================
+// Competition — the weekly trading competition (private-growth engine).
+// One row per Beijing-local week. Ranking = weekly PnL% among entrants who
+// cleared the minimum routed-volume floor (the floor guarantees they
+// generated builder fee = HyperCoco revenue, and filters non-serious play).
+// Prize ($100 default, Top-3 60/30/10) is paid on-chain in USDC to the ranked
+// wallets — settlement is HUMAN-APPROVED: the founder signs the transfer and
+// stamps paidTxHash, mirroring the Rebate payout gate. Each row stores its own
+// terms so changing the env defaults never rewrites a past week.
+// ============================================================
+model Competition {
+  id       String   @id @default(cuid())
+  weekKey  String   @unique // Beijing-local Monday date "YYYY-MM-DD" = week boundary id
+  startsAt DateTime // Beijing Monday 00:00, stored as the UTC instant
+  endsAt   DateTime // startsAt + 7 days
+  status   String   @default("active") // active | settled
+
+  // 1-based sequential period number (#1 = the first competition ever). Shown
+  // in the UI as "第 N 期"; backfilled by migration, set on create.
+  periodNo Int?
+
+  // prizePoolUsd is the TOTAL across both categories ($100). Each of the two
+  // categories (weekly return % and weekly PnL $) pays its OWN split — so the
+  // split below is PER CATEGORY: [30,15,5] = $50/category × 2 = $100 total.
+  prizePoolUsd Decimal @default(100) @db.Decimal(20, 4)
+  minVolumeUsd Decimal @default(5000) @db.Decimal(20, 4)
+  prizeSplit   Int[]   @default([30, 15, 5]) // per-category: rank1/rank2/rank3 award
+  metric       String  @default("pnl_pct") // vestigial since two categories; kept for compat
+
+  settledAt DateTime?
+  entries   CompetitionEntry[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+}
+
+// ============================================================
+// CompetitionEntry — one row per (week, user) who traded that week. Recomputed
+// every worker tick for the live board, then frozen at settlement (rank+prize).
+// ============================================================
+model CompetitionEntry {
+  id            String      @id @default(cuid())
+  competitionId String
+  competition   Competition @relation(fields: [competitionId], references: [id])
+  userId        String
+  user          User        @relation(fields: [userId], references: [id])
+
+  // Live metrics (refreshed each tick; frozen at settlement):
+  startEquityUsd Decimal? @db.Decimal(20, 4) // period-start account value (HL portfolio) — FROZEN once captured
+  // Period-start cumulative PnL on HL's STABLE allTime baseline, captured precisely
+  // while the start is still inside a fine rolling window and then FROZEN. Settlement
+  // diffs the current allTime-baseline PnL against this, so a 31-day month whose start
+  // has aged out of HL's rolling "month" window still ranks/pays correctly.
+  startPnlUsd    Decimal? @db.Decimal(20, 4)
+  pnlUsd         Decimal? @db.Decimal(20, 4) // deposit-adjusted period PnL (HL portfolio)
+  pnlPct         Decimal? @db.Decimal(12, 4) // pnlUsd / startEquityUsd * 100
+  volumeUsd      Decimal  @default(0) @db.Decimal(20, 4) // TOTAL routed notional this week (display)
+  // QUALIFYING volume = notional from fills that carried a builder fee (i.e. traded
+  // THROUGH HyperCoco = revenue). Eligibility gates on THIS, not total volume, so we
+  // don't reward volume traded directly on HL that earns HyperCoco nothing.
+  feeVolumeUsd   Decimal  @default(0) @db.Decimal(20, 4)
+  builderFeeUsd  Decimal  @default(0) @db.Decimal(20, 8) // our gross take from this entrant this week
+  eligible       Boolean  @default(false) // feeVolumeUsd >= comp.minVolumeUsd && pnl present
+
+  // Frozen at settlement — TWO categories, each ranked + paid independently:
+  //   Pct = weekly return % leaderboard;  Pnl = weekly absolute PnL $ leaderboard.
+  rankPct       Int? // rank on the return-% board (1-based, eligible only)
+  prizePct      Decimal?  @db.Decimal(20, 4)
+  paidAtPct     DateTime?
+  paidTxHashPct String?
+  rankPnl       Int? // rank on the PnL-$ board
+  prizePnl      Decimal?  @db.Decimal(20, 4)
+  paidAtPnl     DateTime?
+  paidTxHashPnl String?
+
+  firstSeenAt DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([competitionId, userId])
+  @@index([competitionId, rankPct])
+  @@index([competitionId, rankPnl])
+}

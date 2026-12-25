@@ -1,0 +1,10 @@
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /admin/
+Disallow: /portfolio
+Disallow: /position
+Disallow: /orders
+Disallow: /history
+Disallow: /follows
+Sitemap: https://hypercoco.com/sitemap.xml

@@ -1,0 +1,5 @@
+# Add ffmpeg to the build image so the backend can transcode Telegram voice
+# (OGG/Opus) to WAV for MiMo ASR (mimo-v2.5-asr only accepts wav/mp3/mpeg).
+# `aptPkgs` is additive — Nixpacks still auto-installs Node for build + start.
+[phases.setup]
+aptPkgs = ["ffmpeg"]

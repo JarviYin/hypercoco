@@ -1,0 +1,87 @@
+:root,
+html[data-theme='dark'],
+html.dark {
+  /* Institutional Terminal Palette — crisp obsidian canvas, refined 1px hairlines, clear typography hierarchy */
+  --hc-bg: #070a0d;
+  --hc-surface: #070a0d;
+  --hc-surface-2: #0d1318;
+  --hc-hover: #111a21;
+  --hc-ink: #edf4f4;
+  --hc-muted: #8ea3ad;
+  --hc-faint: #607682;
+  --hc-line: #1a262e;
+  --hc-line-strong: #2a3c47;
+  --hc-accent: #50d2c1;
+  --hc-accent-hover: #79e5d7;
+  --hc-accent-ink: #031110;
+  --hc-accent-soft: rgba(80, 210, 193, 0.1);
+  --hc-up: #19c987;
+  --hc-up-soft: rgba(25, 201, 135, 0.12);
+  --hc-down: #f0485e;
+  --hc-down-soft: rgba(240, 72, 94, 0.12);
+  --hc-warn: #e5a93c;
+  --hc-warn-soft: rgba(229, 169, 60, 0.12);
+  --hc-font-ui: "Inter", "PingFang SC", "Noto Sans SC", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --hc-font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+  --hc-radius: 3px;
+  --hc-radius-sm: 2px;
+  --hc-radius-lg: 4px;
+  --hc-shadow-overlay: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --hc-space-section: 16px;
+
+  --primary-color: var(--hc-accent);
+  --secondary-color: var(--hc-muted);
+  --success-color: var(--hc-up);
+  --info-color: var(--hc-accent);
+  --warning-color: var(--hc-warn);
+  --danger-color: var(--hc-down);
+  --danger-color-light: var(--hc-down);
+  --light-color: var(--hc-surface-2);
+  --dark-color: var(--hc-bg);
+  --bg-color: var(--hc-bg);
+  --dark-bg-color: var(--hc-bg);
+  --dark-text-color: var(--hc-ink);
+  --dark-theme-light-color: var(--hc-accent-soft);
+  --price-up-color: var(--hc-up);
+  --price-down-color: var(--hc-down);
+}
+
+html[data-theme='light'],
+.app-container.rice-light {
+  --hc-bg: #ffffff;
+  --hc-surface: #ffffff;
+  --hc-surface-2: #f8fafc;
+  --hc-hover: #f1f5f9;
+  --hc-ink: #0f172a;
+  --hc-muted: #475569;
+  --hc-faint: #64748b;
+  --hc-line: #e2e8f0;
+  --hc-line-strong: #cbd5e1;
+  --hc-accent: #0b8a79;
+  --hc-accent-hover: #086e60;
+  --hc-accent-ink: #ffffff;
+  --hc-accent-soft: rgba(11, 138, 121, 0.08);
+  --hc-up: #059669;
+  --hc-up-soft: rgba(5, 150, 105, 0.1);
+  --hc-down: #dc2626;
+  --hc-down-soft: rgba(220, 38, 38, 0.09);
+  --hc-warn: #b45309;
+  --hc-warn-soft: rgba(180, 83, 9, 0.09);
+  --hc-shadow-overlay: 0 12px 32px rgba(15, 23, 42, 0.12);
+
+  --primary-color: var(--hc-accent);
+  --secondary-color: var(--hc-muted);
+  --success-color: var(--hc-up);
+  --info-color: var(--hc-accent);
+  --warning-color: var(--hc-warn);
+  --light-color: var(--hc-surface-2);
+  --dark-color: var(--hc-bg);
+  --bg-color: var(--hc-bg);
+  --dark-bg-color: var(--hc-bg);
+  --dark-text-color: var(--hc-ink);
+  --dark-theme-light-color: var(--hc-accent-soft);
+  --price-up-color: var(--hc-up);
+  --price-down-color: var(--hc-down);
+  --danger-color: var(--hc-down);
+  --danger-color-light: var(--hc-down);
+}

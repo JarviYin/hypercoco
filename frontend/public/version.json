@@ -1,0 +1,15 @@
+{
+  "version": "1.0.4",
+  "label": "Beta 1.0.4",
+  "releasedAt": "2026-12-18",
+  "notesZh": [
+    "稳健选人真实度升级：移除 5 点插值伪曲线，改用基于 Hyperliquid 真实 24H/7D/30D 收益柱状图与 30D 最大回撤徽标；精选稳健榜 0 匹配时如实展示空态并提供一键切换「全部可跟单」，绝不混入高风险地址",
+    "资金保护护栏与杠杆安全预演：跟单抽屉新增稳健度记分卡、智能资产范围默认值、固定单笔敞口试算与巨鲸 >50x 固定金额建议；明确标注价格波动止损线与预计保证金 ROE 亏损，硬拦截 SL × 杠杆 > 70% 强平风险，并新增止盈、日亏损熔断、防追高偏离上限、止损冷却与带单漂移自停护栏",
+    "跟单监控与资产 PnL 透明化：跟单管理台展示服务端全量成交/跳过/异常计数、全量中英文原因翻译及自动暂停恢复横幅；资产页新增「跟单净盈亏总览」卡片（已实现 + 未实现 - 手续费 + 资金费）"
+  ],
+  "notesEn": [
+    "Honest lead discovery & zero-fabrication charts: replaced synthetic 5-point sparkline with real Hyperliquid 24H/7D/30D ROI mini-bars and 30D Max DD badge; eliminated silent Boutique fallback so 0-match filters show an honest empty state with 1-click Switch to All Copyable",
+    "Capital protection guardrails & leverage-safe risk calculator: added drawer Stability Scoreboard, smart asset-scope defaulting, Fixed Order exposure telemetry, >50x whale Fixed-Order tip, live Margin ROE & $/trade loss preview, hard SL × Leverage > 70% guard, plus Take-Profit, Max Daily Loss, Anti-Chase Drift, Post-SL Cooldown, and Auto-Pause on Lead Drift",
+    "Accurate follow telemetry & Portfolio Copy PnL: Live Follow table now shows server lifetime ok/skipped/failed counts, clean EN/ZH translations for all guardrail reason codes, and an Auto-Paused resume banner; Portfolio adds a real Copy-Trading Net PnL card (Realized + Unrealized - Fees + Funding)"
+  ]
+}

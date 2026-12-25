@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en" class="dark" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <script>
+      try {
+        const saved = window.localStorage.getItem("theme");
+        const initial = saved === "light" ? "light" : "dark";
+        document.documentElement.classList.toggle("dark", initial === "dark");
+        document.documentElement.dataset.theme = initial;
+        document.documentElement.style.colorScheme = initial;
+      } catch {}
+    </script>
+    <link rel="icon" type="image/png" href="/logo.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="theme-color" content="#070a0d" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="HyperCoco" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>HyperCoco — On-Chain Finance: US Stocks, Oil, Gold &amp; Crypto</title>
+    <meta name="description" content="24/7 non-custodial On-Chain Finance on Hyperliquid. Copy AI-screened smart money and trade US stocks, oil, gold, and crypto." />
+    <link rel="canonical" href="https://hypercoco.com/" />
+    <meta property="og:title" content="HyperCoco — On-Chain Finance: US Stocks, Oil, Gold &amp; Crypto" />
+    <meta property="og:description" content="Track AI-screened smart money and trade US stocks, oil, gold, and crypto 24/7 non-custodially." />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://hypercoco.com/" />
+    <meta property="og:site_name" content="HyperCoco" />
+    <meta property="og:image" content="https://hypercoco.com/logo.png" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:site" content="@hypercoco_com" />
+    <meta name="twitter:title" content="HyperCoco — On-Chain Finance: US Stocks, Oil, Gold &amp; Crypto" />
+    <meta name="twitter:description" content="24/7 non-custodial On-Chain Finance: US stocks, oil, gold, and crypto on Hyperliquid." />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "Organization",
+            "name": "HyperCoco",
+            "url": "https://hypercoco.com/",
+            "sameAs": [
+              "https://x.com/hypercoco_com",
+              "https://t.me/hypercocobot"
+            ]
+          },
+          {
+            "@type": "SoftwareApplication",
+            "name": "HyperCoco",
+            "applicationCategory": "FinanceApplication",
+            "operatingSystem": "Web",
+            "url": "https://hypercoco.com/",
+            "description": "24/7 non-custodial On-Chain Finance: US stocks, oil, gold, and crypto perpetuals on Hyperliquid.",
+            "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+          }
+        ]
+      }
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
