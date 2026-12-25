@@ -16,7 +16,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
   }));
 
   app.get('/health/db', async () => {
-    await prisma.$queryRaw`SELECT 1`;
+    await prisma.$queryRaw`SELECT "authorizationRevision" FROM "Follow" LIMIT 0`;
     return { db: 'ok' };
   });
 
@@ -25,7 +25,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
   // and must not make a healthy release impossible to roll out while starting.
   app.get('/health/deploy', async (_req, reply) => {
     const [dbResult, redisResult] = await Promise.allSettled([
-      prisma.$queryRaw`SELECT 1`,
+      prisma.$queryRaw`SELECT "authorizationRevision" FROM "Follow" LIMIT 0`,
       redis.ping(),
     ]);
     const ready = dbResult.status === 'fulfilled' && redisResult.status === 'fulfilled';
@@ -42,7 +42,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/health/ready', async (_req, reply) => {
     const [dbResult, redisResult] = await Promise.allSettled([
-      prisma.$queryRaw`SELECT 1`,
+      prisma.$queryRaw`SELECT "authorizationRevision" FROM "Follow" LIMIT 0`,
       redis.ping(),
     ]);
     const copy = getRuntimeHealth('copy-engine');

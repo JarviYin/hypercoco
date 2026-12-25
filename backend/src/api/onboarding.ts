@@ -1,10 +1,15 @@
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { FastifyInstance } from 'fastify';
+import { verifyTypedData } from 'viem';
 import { z } from 'zod';
+import { requireExpectedAccount } from '../auth/expected-account.js';
 import { requireAuth } from '../auth/middleware.js';
+import { walletActionsEnabled } from '../hyperliquid/fees.js';
 import { maxBuilderFeeForHyperCoco } from '../hyperliquid/info.js';
 import { env } from '../lib/env.js';
 import { humanizeOnboardingHlError } from '../live-agent/hl-errors.js';
 import { getLiveReadiness } from '../live-agent/readiness.js';
+import { HL_CHAIN, HL_SIGNATURE_CHAIN_ID } from '../onboarding/eip712.js';
 import {
   HlBroadcastError,
   agentNameWithMaxValidity,
@@ -19,14 +24,48 @@ import {
 } from '../onboarding/index.js';
 
 /** The signed message + main-wallet ECDSA signature returned by the frontend. */
+const signedFields = z.object({
+  hyperliquidChain: z.literal(HL_CHAIN),
+  signatureChainId: z.literal(`0x${HL_SIGNATURE_CHAIN_ID.toString(16)}`),
+  nonce: z.number().int().positive().safe(),
+});
+const address = z.string().regex(/^0x[a-fA-F0-9]{40}$/);
+const signature = z.string().regex(/^0x[a-fA-F0-9]{130}$/);
 const confirmBodySchema = z.object({
-  action: z.record(z.string(), z.unknown()),
-  signature: z.string().regex(/^0x[a-fA-F0-9]{130}$/),
+  action: signedFields
+    .extend({ agentAddress: address, agentName: z.string().min(1).max(128) })
+    .strict(),
+  signature,
+});
+const confirmBuilderBodySchema = z.object({
+  action: signedFields.extend({ builder: address, maxFeeRate: z.string() }).strict(),
+  signature,
+  maxFeeBps: z.number().int().min(1).max(10),
 });
 
-const confirmBuilderBodySchema = confirmBodySchema.extend({
-  maxFeeBps: z.number().int().min(1).max(100),
-});
+async function requireWalletActions(_req: FastifyRequest, reply: FastifyReply) {
+  if (!walletActionsEnabled()) {
+    return reply
+      .code(403)
+      .send({ error: 'WalletActionsDisabled', code: 'WALLET_ACTIONS_DISABLED' });
+  }
+}
+
+async function signedBySession(
+  user: string,
+  signature: string,
+  typed:
+    | ReturnType<typeof buildApproveAgentTypedData>
+    | ReturnType<typeof buildApproveBuilderFeeTypedData>,
+) {
+  return verifyTypedData({
+    ...typed,
+    address: user as `0x${string}`,
+    signature: signature as `0x${string}`,
+  }).catch(() => false);
+}
+
+const walletGuards = [requireAuth, requireExpectedAccount, requireWalletActions];
 
 export async function onboardingRoutes(app: FastifyInstance): Promise<void> {
   /**
@@ -52,7 +91,7 @@ export async function onboardingRoutes(app: FastifyInstance): Promise<void> {
    * Step 1: ensure the user has an Agent Wallet, return its address +
    * EIP-712 typed data the user must sign with their main wallet.
    */
-  app.post('/api/onboarding/agent-wallet', { preHandler: [requireAuth] }, async (req, reply) => {
+  app.post('/api/onboarding/agent-wallet', { preHandler: walletGuards }, async (req, reply) => {
     try {
       const readiness = await getLiveReadiness(req.user.sub);
       if (!readiness.funded) {
@@ -88,7 +127,7 @@ export async function onboardingRoutes(app: FastifyInstance): Promise<void> {
    */
   app.post(
     '/api/onboarding/agent-wallet/confirm',
-    { preHandler: [requireAuth] },
+    { preHandler: walletGuards },
     async (req, reply) => {
       const parsed = confirmBodySchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -107,6 +146,14 @@ export async function onboardingRoutes(app: FastifyInstance): Promise<void> {
           message:
             'This signature approves a different agent than your current Agent Wallet. Please restart “Enable trading” to sign a fresh approval.',
         });
+      }
+      const typed = buildApproveAgentTypedData({
+        agentAddress: parsed.data.action.agentAddress as `0x${string}`,
+        agentName: parsed.data.action.agentName,
+        nonce: parsed.data.action.nonce,
+      });
+      if (!(await signedBySession(req.user.sub, parsed.data.signature, typed))) {
+        return reply.code(409).send({ error: 'SignerMismatch' });
       }
       try {
         const sig = signatureFromHex(parsed.data.signature);
@@ -143,8 +190,8 @@ export async function onboardingRoutes(app: FastifyInstance): Promise<void> {
    * POST /api/onboarding/builder-fee
    * Same shape: return typed data for the user to sign.
    */
-  app.post('/api/onboarding/builder-fee', { preHandler: [requireAuth] }, async (req, reply) => {
-    if (!env.HYPERCOCO_BUILDER_ADDRESS) {
+  app.post('/api/onboarding/builder-fee', { preHandler: walletGuards }, async (req, reply) => {
+    if (!env.HYPERCOCO_BUILDER_ADDRESS || !env.HYPERCOCO_BUILDER_FEE_BPS) {
       return reply.code(503).send({
         error: 'BuilderNotConfigured',
         hint: 'HYPERCOCO_BUILDER_ADDRESS env not set',
@@ -198,7 +245,7 @@ export async function onboardingRoutes(app: FastifyInstance): Promise<void> {
    */
   app.post(
     '/api/onboarding/builder-fee/confirm',
-    { preHandler: [requireAuth] },
+    { preHandler: walletGuards },
     async (req, reply) => {
       const parsed = confirmBuilderBodySchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -210,6 +257,8 @@ export async function onboardingRoutes(app: FastifyInstance): Promise<void> {
       const signedBuilder = String(parsed.data.action.builder ?? '').toLowerCase();
       if (
         !env.HYPERCOCO_BUILDER_ADDRESS ||
+        parsed.data.maxFeeBps !== env.HYPERCOCO_BUILDER_FEE_BPS ||
+        parsed.data.action.maxFeeRate !== `${env.HYPERCOCO_BUILDER_FEE_BPS / 100}%` ||
         signedBuilder !== env.HYPERCOCO_BUILDER_ADDRESS.toLowerCase()
       ) {
         return reply.code(409).send({
@@ -217,6 +266,14 @@ export async function onboardingRoutes(app: FastifyInstance): Promise<void> {
           message:
             'This signature approves a different builder than HyperCoco. Please restart to sign a fresh approval.',
         });
+      }
+      const typed = buildApproveBuilderFeeTypedData({
+        builderAddress: parsed.data.action.builder as `0x${string}`,
+        maxFeeRate: parsed.data.action.maxFeeRate,
+        nonce: parsed.data.action.nonce,
+      });
+      if (!(await signedBySession(req.user.sub, parsed.data.signature, typed))) {
+        return reply.code(409).send({ error: 'SignerMismatch' });
       }
       try {
         const sig = signatureFromHex(parsed.data.signature);

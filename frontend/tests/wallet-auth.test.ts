@@ -6,6 +6,7 @@ import {
   WalletAuthorizationError,
   type Eip1193ProviderLike,
 } from '../src/utils/wallet-auth.ts'
+import { verifyProviderAccountAndArbitrum } from '../src/utils/wallet-provider.ts'
 
 function fakeProvider(accounts: unknown, error?: unknown): Eip1193ProviderLike {
   return {
@@ -102,4 +103,15 @@ test('isUserRejection recognises 4001', () => {
   assert.equal(isUserRejection({ code: 4001 }), true)
   assert.equal(isUserRejection(new Error('User rejected the request')), true)
   assert.equal(isUserRejection(new Error('boom')), false)
+})
+
+test('deposit signing provider rejects account and chain changes before a transfer attempt', async () => {
+  let transfers = 0
+  const provider: Eip1193ProviderLike = { request: async ({ method }) => method === 'eth_accounts' ? ['0xabc'] : '0xa4b1' }
+  await verifyProviderAccountAndArbitrum(provider, '0xabc')
+  const changedAccount: Eip1193ProviderLike = { request: async ({ method }) => method === 'eth_accounts' ? ['0xdef'] : '0xa4b1' }
+  await assert.rejects(verifyProviderAccountAndArbitrum(changedAccount, '0xabc'))
+  const changedChain: Eip1193ProviderLike = { request: async ({ method }) => method === 'eth_accounts' ? ['0xabc'] : '0x1' }
+  await assert.rejects(verifyProviderAccountAndArbitrum(changedChain, '0xabc'))
+  assert.equal(transfers, 0)
 })

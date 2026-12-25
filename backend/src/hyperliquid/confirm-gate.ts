@@ -49,6 +49,7 @@ export type ExecutorErrorCode =
   | 'AGENT_NOT_APPROVED'
   | 'AGENT_NOT_REGISTERED'
   | 'BUILDER_NOT_APPROVED'
+  | 'BUILDER_FEE_POLICY_MISMATCH'
   | 'LIVE_READINESS_REQUIRED'
   | 'AGENT_KEY_MISSING'
   | 'LEVERAGE_FAILED'
@@ -63,6 +64,17 @@ export class ExecutorError extends Error {
   constructor(
     public readonly code: ExecutorErrorCode,
     message?: string,
+    /**
+     * Exchange evidence retained when an opening order exposed the account but
+     * its protective stop could not be established. Callers must not infer the
+     * requested plan size from this error: IOC orders may fill partially.
+     */
+    public readonly exposure?: {
+      filledSize: number;
+      oid?: number;
+      closedSize: number;
+      closeOid?: number;
+    },
   ) {
     super(message ?? code);
     this.name = 'ExecutorError';

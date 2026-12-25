@@ -1,9 +1,11 @@
+import { verifyProviderAccountAndArbitrum } from '@/utils/wallet-provider'
 import { ref } from 'vue'
 import { createGlobalState } from '@vueuse/core'
 import useApi from './useApi'
 import useAuth from './useAuth'
 import useProvider from './useProvider'
 import useWallet from './useWallet'
+import useTradingReadiness from './useTradingReadiness'
 import { ensureWalletAuthorization } from '@/utils/wallet-auth'
 
 interface AgentWalletResponse {
@@ -23,6 +25,7 @@ interface BuilderFeeResponse {
   typedData: AgentWalletResponse['typedData']
 }
 
+
 const EIP712_DOMAIN_TYPE = [
   { name: 'name', type: 'string' },
   { name: 'version', type: 'string' },
@@ -30,14 +33,21 @@ const EIP712_DOMAIN_TYPE = [
   { name: 'verifyingContract', type: 'address' },
 ]
 
-async function signHlTypedData(typedData: AgentWalletResponse['typedData']): Promise<string> {
+async function signHlTypedData(expected: string, typedData: AgentWalletResponse['typedData']): Promise<string> {
   const { getProvider } = useProvider()
   const { walletAddress, checkIsArbitrum } = useWallet()
   const { me } = useAuth()
   const provider = getProvider()
   const liveAccount = await ensureWalletAuthorization(provider, me.value?.address ?? undefined)
   walletAddress.value = liveAccount
-  await checkIsArbitrum()
+  if (!(await checkIsArbitrum())) {
+    throw new Error('Please switch to Arbitrum network')
+  }
+  if (liveAccount.toLowerCase() !== expected || getProvider() !== provider ||
+      typedData.domain.chainId !== 42161 || typedData.message.hyperliquidChain !== 'Mainnet') {
+    throw new Error('Wallet account or network changed')
+  }
+  await verifyProviderAccountAndArbitrum(provider, expected)
   const payload = JSON.stringify({
     domain: typedData.domain,
     types: { EIP712Domain: EIP712_DOMAIN_TYPE, ...typedData.types },
@@ -56,17 +66,21 @@ export const useOnboardState = createGlobalState(() => ({
 export default function useOnboard() {
   const { api } = useApi()
   const { refreshMe } = useAuth()
+  const { assertSessionAccount, assertWalletActionsReady } = useTradingReadiness()
   const { step, agentAddress, error } = useOnboardState()
 
   async function activateAgentWallet(): Promise<void> {
     error.value = null
     step.value = 'agent'
     try {
-      const res = await api.post<AgentWalletResponse>('/api/onboarding/agent-wallet', {})
+      await assertWalletActionsReady()
+      const account = assertSessionAccount()
+      const opts = { headers: { 'X-HyperCoco-Account': account } }
+      const res = await api.post<AgentWalletResponse>('/api/onboarding/agent-wallet', {}, opts)
       agentAddress.value = res.agentAddress
       step.value = 'agent_signing'
-      const signature = await signHlTypedData(res.typedData)
-      await api.post('/api/onboarding/agent-wallet/confirm', { action: res.typedData.message, signature })
+      const signature = await signHlTypedData(account, res.typedData)
+      await api.post('/api/onboarding/agent-wallet/confirm', { action: res.typedData.message, signature }, opts)
       await refreshMe()
     } catch (e) {
       error.value = (e as Error).message
@@ -75,18 +89,24 @@ export default function useOnboard() {
     }
   }
 
-  async function approveBuilderFee(maxFeeBps = 4): Promise<void> {
+  async function approveBuilderFee(maxFeeBps: number): Promise<void> {
     error.value = null
     step.value = 'builder'
     try {
-      const res = await api.post<BuilderFeeResponse>('/api/onboarding/builder-fee', {})
+      await assertWalletActionsReady()
+      const account = assertSessionAccount()
+      const opts = { headers: { 'X-HyperCoco-Account': account } }
+      const res = await api.post<BuilderFeeResponse>('/api/onboarding/builder-fee', {}, opts)
+      if (res.feeBps !== maxFeeBps || res.typedData.message.maxFeeRate !== `${maxFeeBps / 100}%`) {
+        throw new Error('Builder fee cap changed. Refresh and review the new cap.')
+      }
       step.value = 'builder_signing'
-      const signature = await signHlTypedData(res.typedData)
+      const signature = await signHlTypedData(account, res.typedData)
       await api.post('/api/onboarding/builder-fee/confirm', {
         action: res.typedData.message,
         signature,
-        maxFeeBps: res.feeBps ?? maxFeeBps,
-      })
+        maxFeeBps,
+      }, opts)
       await refreshMe()
       step.value = 'done'
     } catch (e) {

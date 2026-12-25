@@ -1,4 +1,5 @@
 import { getAccountSummary } from '../hyperliquid/account.js';
+import { feePolicy, walletActionsEnabled } from '../hyperliquid/fees.js';
 import { maxBuilderFeeForHyperCoco, onChainAgentStatus } from '../hyperliquid/info.js';
 import { prisma } from '../lib/db.js';
 import { env } from '../lib/env.js';
@@ -15,6 +16,9 @@ export type ReadinessStepStatus = 'complete' | 'current' | 'locked';
 export interface LiveReadiness {
   address: string;
   funded: boolean;
+  walletActionsEnabled: boolean;
+  builderFeeBps: number;
+  effectiveBuilderFeeBps: number;
   account: {
     equityUsd: number;
     withdrawableUsd: number;
@@ -86,6 +90,7 @@ export async function getLiveReadiness(
     prisma.user.findUnique({
       where: { address: normalized },
       select: {
+        referredBy: true,
         agentApprovedAt: true,
         agentAddress: true,
         builderApproved: true,
@@ -125,12 +130,16 @@ export async function getLiveReadiness(
     !builderRequired ||
     dbBuilderSufficient ||
     (agentApproved && (await maxBuilderFeeForHyperCoco(normalized)) >= requiredTenthsBps);
+  const policy = feePolicy(user?.referredBy);
   const permissionsReady = agentApproved && builderApproved;
   const operatorReady = operator.ready;
   const reconciliationReady = reconciliationWorkerHealthy();
 
   return {
     address: normalized,
+    walletActionsEnabled: walletActionsEnabled(),
+    builderFeeBps: (policy?.baseTenths ?? 0) / 10,
+    effectiveBuilderFeeBps: (policy?.chargedTenths ?? 0) / 10,
     funded,
     account: {
       equityUsd: account.totalEquity,

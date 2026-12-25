@@ -11,7 +11,7 @@ describe('crypto.encryptAgentKey / decryptAgentKey', () => {
   it('round-trips a private-key-shaped hex string', () => {
     const plaintext = `0x${'ab'.repeat(32)}`;
     const blob = encryptAgentKey(plaintext);
-    expect(blob).toMatch(/^v[12]:[0-9a-f]+:[0-9a-f]+:[0-9a-f]+$/);
+    expect(blob).toMatch(/^v2:[0-9a-f]+:[0-9a-f]+:[0-9a-f]+$/);
     expect(decryptAgentKey(blob)).toBe(plaintext);
   });
 

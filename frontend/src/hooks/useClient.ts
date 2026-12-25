@@ -1,3 +1,4 @@
+import { verifyProviderAccountAndArbitrum } from '@/utils/wallet-provider'
 import { createGlobalState } from "@vueuse/core";
 import * as hl from "@nktkas/hyperliquid";
 import { createWalletClient, custom } from "viem";
@@ -29,7 +30,17 @@ const useClient = createGlobalState(() => {
 
     // All signing goes through the active EIP-1193 / EIP-6963 browser wallet provider.
     const getExchangeClientForExternalWallet = async (account: `0x${string}`) => {
-        const externalWallet = createWalletClient({ account, transport: custom(getProvider()) });
+        const provider = getProvider();
+        const externalWallet = createWalletClient({
+            account,
+            transport: custom({
+                async request(args: { method: string; params?: unknown }) {
+                    await verifyProviderAccountAndArbitrum(provider, account);
+                    if (provider !== getProvider()) throw new Error("Wallet provider changed");
+                    return provider.request(args);
+                },
+            }, { retryCount: 0 }),
+        });
         const exchangeClient = new hl.ExchangeClient({
             transport: new hl.HttpTransport({ timeout: 20_000, fetchOptions: { keepalive: false } }),
             wallet: externalWallet,

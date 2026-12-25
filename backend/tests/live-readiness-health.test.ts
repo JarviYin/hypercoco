@@ -41,6 +41,9 @@ function readyFixture(): LiveReadiness {
       { id: 'builder', status: 'complete' },
     ],
     canPreview: true,
+    walletActionsEnabled: true,
+    builderFeeBps: 4,
+    effectiveBuilderFeeBps: 4,
     canConfirm: true,
   };
 }

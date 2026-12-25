@@ -1,8 +1,6 @@
-# V2 Trading Executor — Spec
+# V2 Trading Executor — archived design
 
-**Status:** Not yet implemented. MVP `src/ai-pro/skills/hl-trading/executor.ts` returns `simulated: true` for every CONFIRM. This document is the implementation contract for making it real.
-
-**Why deferred (from the autonomous run):** Real on-chain order submission touches user money. With no real users yet and no e2e harness to assert "the right order got placed", flying solo on this while you sleep would be irresponsible. The spec below is what's needed to land it safely the next session.
+This proposal predates the current implementation. See the [executor](../src/hyperliquid/executor.ts), [reconciliation worker](../src/workers/trade-execution-reconcile.ts) and [operator guide](../OPERATIONS.md) for current behavior. Execution and protection orders can have independent outcomes.
 
 ---
 

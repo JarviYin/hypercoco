@@ -6,6 +6,7 @@ import useAccount from './useAccount'
 import useAuth from './useAuth'
 import useI18n from './useI18n'
 import useWallet from './useWallet'
+import useTradingReadiness from './useTradingReadiness'
 
 /**
  * One trading-entry gate for the market list and chart workspace. Keeping this
@@ -16,6 +17,7 @@ export default function useOrderDialog() {
   const selectedCoin = ref<PerpItem | null>(null)
   const { walletAddress } = useWallet()
   const { me, isAuthenticated } = useAuth()
+  const { load: loadReadiness } = useTradingReadiness()
   const { summaryInfo } = useAccount()
   const { t } = useI18n()
   const router = useRouter()
@@ -29,7 +31,10 @@ export default function useOrderDialog() {
         })
         return
       }
-      if (!me.value?.agentApprovedAt || !me.value?.builderApproved) {
+      const readiness = await loadReadiness()
+      if (readiness.address?.toLowerCase() !== walletAddress.value?.toLowerCase() ||
+        !readiness.walletActionsEnabled || !readiness.canConfirm ||
+        !readiness.permissions.agentApproved || !readiness.permissions.builderApproved) {
         await router.push('/onboard')
         return
       }

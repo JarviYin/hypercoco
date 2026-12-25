@@ -186,6 +186,7 @@ function makeFollow(overrides: Record<string, unknown> = {}) {
     takeProfitPct: null,
     liveAuthorizedAt: AUTH_AT,
     liveAuthorizationVersion: 1,
+    authorizationRevision: 1,
     scopeType: null,
     scopeKey: null,
     scopeSymbols: null,
@@ -202,6 +203,12 @@ function makeFollow(overrides: Record<string, unknown> = {}) {
 
 describe('Beta 1.0.4 Copy Engine Capital Protection, Accounting & API Guardrails', () => {
   const redisStore = new Map<string, string>();
+  const riskKey = (id: string, revision = 1) => `follow:risk:${id}:${revision}`;
+  const putRiskConfig = (id: string, config: Record<string, unknown>, authorizationRevision = 1) =>
+    redisStore.set(
+      riskKey(id, authorizationRevision),
+      JSON.stringify({ id, authorizationRevision, config }),
+    );
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -234,6 +241,7 @@ describe('Beta 1.0.4 Copy Engine Capital Protection, Accounting & API Guardrails
       stopLossPct: '0.05',
       liveAuthorizedAt: AUTH_AT,
       liveAuthorizationVersion: 1,
+      authorizationRevision: 1,
       scopeSymbols: null,
       smartMoney: { id: 'lead-1', address: LEAD_A },
     });
@@ -260,7 +268,17 @@ describe('Beta 1.0.4 Copy Engine Capital Protection, Accounting & API Guardrails
 
     mocks.redisGet.mockImplementation(async (key: string) => redisStore.get(key) ?? null);
     mocks.redisMget.mockImplementation(async (...keys: string[]) =>
-      keys.map((k) => redisStore.get(k) ?? null),
+      keys.map((k) => {
+        const stored = redisStore.get(k);
+        if (stored) return stored;
+        const match = /^follow:risk:([^:]+):(\d+)$/.exec(k);
+        if (!match) return null;
+        return JSON.stringify({
+          id: match[1],
+          authorizationRevision: Number(match[2]),
+          config: DEFAULT_FOLLOW_V21_CONFIG,
+        });
+      }),
     );
     mocks.redisSet.mockImplementation(async (key: string, val: string, ...args: unknown[]) => {
       const hasNx = args.includes('NX');
@@ -487,16 +505,14 @@ describe('Beta 1.0.4 Copy Engine Capital Protection, Accounting & API Guardrails
   // ── 4. GET /api/follows: lifetime counts + funding sign proof + leadHealth + portfolioSummary ──
   it('returns true lifetime groupBy counts, proves funding sign in netPnlUsd, and exposes leadHealth & portfolioSummary', async () => {
     const staleDate = new Date(Date.now() - 36 * 3_600_000); // 36h stale
-    redisStore.set(
-      'follow:v21:cfg:follow-paid',
-      JSON.stringify({
-        ...DEFAULT_FOLLOW_V21_CONFIG,
-        lastAutoPauseReason: 'LEAD_STYLE_DRIFT_PAUSED',
-      }),
-    );
+    putRiskConfig('follow-paid', {
+      ...DEFAULT_FOLLOW_V21_CONFIG,
+      lastAutoPauseReason: 'LEAD_STYLE_DRIFT_PAUSED',
+    });
     mocks.findFollows.mockResolvedValue([
       {
         id: 'follow-paid',
+        authorizationRevision: 1,
         enabled: true,
         state: 'paused',
         maxLeverage: 5,
@@ -514,6 +530,7 @@ describe('Beta 1.0.4 Copy Engine Capital Protection, Accounting & API Guardrails
       },
       {
         id: 'follow-received',
+        authorizationRevision: 1,
         enabled: true,
         state: 'active',
         maxLeverage: 5,
@@ -803,8 +820,170 @@ describe('Beta 1.0.4 Copy Engine Capital Protection, Accounting & API Guardrails
 
     expect(mocks.recordSkippedCopyTrade).not.toHaveBeenCalled();
     expect(mocks.planTrade).not.toHaveBeenCalled();
-    // Snapshot MUST remain untouched so the next tick retries cleanly!
-    expect(redisStore.get(`copyeng:lead:${LEAD_A}`)).toBe(origSnap);
+    // Only this follower's cursor stays behind. The shared legacy key may
+    // advance without making another follower miss a later change.
+    expect(redisStore.get(`copyeng:follow:${follow.id}:lead:${LEAD_A}`)).toBe(origSnap);
+  });
+
+  it('keeps A’s exit when B times out on the WS open and polling observes a flat lead', async () => {
+    const first = makeFollow({ id: 'first' });
+    const second = makeFollow({ id: 'second', user: { id: 'second-user', address: LEAD_B } });
+    mocks.findFollows.mockResolvedValue([first, second]);
+    const baseline = JSON.stringify(createLeadSnapshot({}, AUTH_AT.getTime() + 60_000));
+    redisStore.set(`copyeng:lead:${LEAD_A}`, baseline);
+    mocks.getAccountSummary.mockImplementation(async (address: string) => {
+      if (address.toLowerCase() === LEAD_B) throw new Error('timeout');
+      return { totalEquity: 10_000, perpCollateralAvailable: 10_000 };
+    });
+    let open = true;
+    mocks.getPositions.mockImplementation(async (address: string) =>
+      open && address.toLowerCase() === LEAD_A
+        ? [
+            {
+              coin: 'BTC',
+              side: 'long',
+              size: '0.5',
+              entryPx: '60000',
+              positionValue: '30000',
+              leverage: { type: 'cross', value: 3 },
+            },
+          ]
+        : [],
+    );
+    mocks.planTrade.mockResolvedValue({
+      id: 'preview',
+      intent: 'open',
+      blocked: true,
+      warnings: ['mock block'],
+      derived: { entryPx: 60000, sizeCoin: 0.001, sizeUsd: 60, leverage: 3 },
+      actions: [],
+    });
+    await runCopyEngineForLead(LEAD_A);
+    expect(redisStore.get(`copyeng:follow:second:lead:${LEAD_A}`)).toBe(baseline);
+    expect(redisStore.get(`copyeng:follow:first:lead:${LEAD_A}`)).toContain('BTC');
+    open = false;
+    await runCopyEngine();
+    await runCopyEngineForLead(LEAD_A);
+    const exits = mocks.recordSkippedCopyTrade.mock.calls
+      .map(([row]) => row)
+      .filter((row) => row.triggerType === 'close');
+    expect(exits).toHaveLength(1);
+    expect(exits[0].followId).toBe('first');
+  });
+
+  it('keeps each follow cursor independent so a lead close reaches every follower', async () => {
+    const first = makeFollow({ id: 'follow-first' });
+    const second = makeFollow({ id: 'follow-second' });
+    mocks.findFollows.mockResolvedValue([first, second]);
+    redisStore.set(
+      `copyeng:lead:${LEAD_A}`,
+      JSON.stringify(
+        createLeadSnapshot(
+          { BTC: { coin: 'BTC', side: 'long', size: 1, notionalUsd: 50_000, leverage: 3 } },
+          AUTH_AT.getTime() + 60_000,
+        ),
+      ),
+    );
+    mocks.getPositions.mockResolvedValue([]);
+
+    await runCopyEngine();
+
+    expect(mocks.recordSkippedCopyTrade).toHaveBeenCalledWith(
+      expect.objectContaining({
+        followId: first.id,
+        triggerType: 'close',
+        change: expect.objectContaining({ coin: 'BTC' }),
+      }),
+    );
+    expect(mocks.recordSkippedCopyTrade).toHaveBeenCalledWith(
+      expect.objectContaining({
+        followId: second.id,
+        triggerType: 'close',
+        change: expect.objectContaining({ coin: 'BTC' }),
+      }),
+    );
+    expect(redisStore.get(`copyeng:follow:${first.id}:lead:${LEAD_A}`)).toBeTruthy();
+    expect(redisStore.get(`copyeng:follow:${second.id}:lead:${LEAD_A}`)).toBeTruthy();
+  });
+
+  it('fails closed for opens without an approved revision-bound risk configuration', async () => {
+    const follow = makeFollow();
+    mocks.findFollows.mockResolvedValue([follow]);
+    mocks.redisMget.mockResolvedValue([null]);
+    redisStore.set(
+      `copyeng:lead:${LEAD_A}`,
+      JSON.stringify(createLeadSnapshot({}, AUTH_AT.getTime() + 60_000)),
+    );
+    mocks.getPositions.mockImplementation(async (addr: string) =>
+      addr.toLowerCase() === LEAD_A
+        ? [
+            {
+              coin: 'BTC',
+              side: 'long',
+              size: '0.5',
+              entryPx: '60000',
+              positionValue: '30000',
+              leverage: { type: 'cross', value: 3 },
+            },
+          ]
+        : [],
+    );
+
+    await runCopyEngine();
+
+    expect(mocks.planTrade).not.toHaveBeenCalled();
+    expect(mocks.recordSkippedCopyTrade).toHaveBeenCalledWith(
+      expect.objectContaining({ followId: follow.id, reasonCode: 'RISK_CONFIG_UNAVAILABLE' }),
+    );
+  });
+
+  it('rechecks a changed authorization revision before claiming a new opening order', async () => {
+    const follow = makeFollow();
+    mocks.findFollows.mockResolvedValue([follow]);
+    mocks.findFollow.mockResolvedValue({
+      enabled: true,
+      state: 'active',
+      liveAuthorizedAt: AUTH_AT,
+      liveAuthorizationVersion: 1,
+      authorizationRevision: 2,
+    });
+    redisStore.set(
+      `copyeng:lead:${LEAD_A}`,
+      JSON.stringify(createLeadSnapshot({}, AUTH_AT.getTime() + 60_000)),
+    );
+    mocks.getPositions.mockImplementation(async (addr: string) =>
+      addr.toLowerCase() === LEAD_A
+        ? [
+            {
+              coin: 'BTC',
+              side: 'long',
+              size: '0.5',
+              entryPx: '60000',
+              positionValue: '30000',
+              leverage: { type: 'cross', value: 3 },
+            },
+          ]
+        : [],
+    );
+    mocks.planTrade.mockResolvedValue({
+      id: 'open-plan',
+      intent: 'open',
+      blocked: false,
+      warnings: [],
+      expiresAt: Date.now() + 60_000,
+      derived: { entryPx: 60_000, sizeCoin: 0.00025, sizeUsd: 15, leverage: 3 },
+      actions: [{ step: 'order', payload: {} }],
+    });
+
+    await runCopyEngine();
+
+    expect(mocks.claimTradeExecution).not.toHaveBeenCalled();
+    expect(mocks.executePlan).not.toHaveBeenCalled();
+    expect(mocks.recordFailedCopyTrade).toHaveBeenCalledWith(
+      expect.objectContaining({
+        errorMessage: expect.stringContaining('authorization was revoked'),
+      }),
+    );
   });
 
   // ── 8. Anti-Chase Entry Drift Guard ──
@@ -965,10 +1144,7 @@ describe('Beta 1.0.4 Copy Engine Capital Protection, Accounting & API Guardrails
   it('auto-pauses follow and records DAILY_LOSS_LIMIT_REACHED when 24h realized net PnL <= -maxDailyLossUsd', async () => {
     const follow = makeFollow();
     mocks.findFollows.mockResolvedValue([follow]);
-    redisStore.set(
-      `follow:v21:cfg:${follow.id}`,
-      JSON.stringify({ ...DEFAULT_FOLLOW_V21_CONFIG, maxDailyLossUsd: 50 }),
-    );
+    putRiskConfig(follow.id, { ...DEFAULT_FOLLOW_V21_CONFIG, maxDailyLossUsd: 50 });
     redisStore.set(
       `copyeng:lead:${LEAD_A}`,
       JSON.stringify(createLeadSnapshot({}, AUTH_AT.getTime() + 60_000)),
@@ -997,11 +1173,11 @@ describe('Beta 1.0.4 Copy Engine Capital Protection, Accounting & API Guardrails
     expect(mocks.planTrade).not.toHaveBeenCalled();
     expect(mocks.updateManyFollow).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: follow.id, state: 'active' },
+        where: { id: follow.id, state: 'active', authorizationRevision: 1 },
         data: expect.objectContaining({ state: 'paused', pausedAt: expect.any(Date) }),
       }),
     );
-    expect(JSON.parse(redisStore.get(`follow:v21:cfg:${follow.id}`)!)).toMatchObject({
+    expect(JSON.parse(redisStore.get(riskKey(follow.id, 2))!).config).toMatchObject({
       lastAutoPauseReason: 'DAILY_LOSS_LIMIT_REACHED',
     });
     expect(mocks.recordSkippedCopyTrade).toHaveBeenCalledWith(
@@ -1084,11 +1260,11 @@ describe('Beta 1.0.4 Copy Engine Capital Protection, Accounting & API Guardrails
     expect(mocks.planTrade).not.toHaveBeenCalled();
     expect(mocks.updateManyFollow).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: driftedFollow.id, state: 'active' },
+        where: { id: driftedFollow.id, state: 'active', authorizationRevision: 1 },
         data: expect.objectContaining({ state: 'paused' }),
       }),
     );
-    expect(JSON.parse(redisStore.get(`follow:v21:cfg:${driftedFollow.id}`)!)).toMatchObject({
+    expect(JSON.parse(redisStore.get(riskKey(driftedFollow.id, 2))!).config).toMatchObject({
       lastAutoPauseReason: 'LEAD_STYLE_DRIFT_PAUSED',
     });
     expect(mocks.recordSkippedCopyTrade).toHaveBeenCalledWith(

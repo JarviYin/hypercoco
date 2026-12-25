@@ -22,12 +22,14 @@ import { withRetry429 } from '../lib/retry.js';
  * short page — otherwise a heavy trader silently loses every fill past #2000 and
  * builder-fee revenue is undercounted forever.
  *
- * Caveat (same as rebate-sync): HL exposes `builderFee` (fee to whatever builder
+ * Caveat for volume analytics only: HL exposes `builderFee` (fee to whatever builder
  * was on the order) but not the builder address, so a user who also trades via
  * another broker would over-count. Source is left 'manual'; classification is a
  * later enrichment (join on CopyTrade.copyOid).
  */
 export interface HlFill {
+  oid?: number;
+  cloid?: string | null;
   tid: number;
   coin: string;
   side: string; // 'B' (buy/bid) | 'A' (sell/ask)

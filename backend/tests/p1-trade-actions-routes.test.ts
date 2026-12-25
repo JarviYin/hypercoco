@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
     HL_MAINNET: true,
     HYPERCOCO_BUILDER_ADDRESS: '0x2222222222222222222222222222222222222222',
     HYPERCOCO_BUILDER_FEE_BPS: 4,
+    INVITEE_FEE_DISCOUNT: 0.2,
     GEOBLOCK_ENABLED: false,
   },
   findUser: vi.fn(),
@@ -27,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   getCoinMeta: vi.fn(),
 }));
 
+vi.mock('../src/leads/lead-profiles.js', () => ({ getPartnerRebateRate: async () => 0.5 }));
 vi.mock('../src/lib/env.js', () => ({ env: mocks.env }));
 vi.mock('../src/lib/geoblock.js', () => ({ geoblockTrading: vi.fn(async () => {}) }));
 vi.mock('../src/auth/middleware.js', () => ({
@@ -109,6 +111,62 @@ describe('P1-5 trade-actions routes: cancel error check, builder fee threshold &
     mocks.getPositions.mockResolvedValue([]);
   });
 
+  it('blocks stale and missing expected accounts before loading an agent', async () => {
+    const app = await buildApp();
+    for (const account of ['', '0x2222222222222222222222222222222222222222']) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/trading/order',
+        headers: { 'x-hypercoco-account': account },
+        payload: {},
+      });
+      expect(res.statusCode).toBe(409);
+      expect(res.json().code).toBe('ACCOUNT_MISMATCH');
+    }
+    expect(mocks.findUser).not.toHaveBeenCalled();
+    expect(mocks.order).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('matches manual preview, policy snapshot and exchange fee for referred accounts', async () => {
+    const app = await buildApp();
+    const orders = [{ a: 1, b: true, r: false, p: '100', s: '1', t: { limit: { tif: 'Ioc' } } }];
+    mocks.findUser.mockResolvedValue({
+      id: 'user-1',
+      agentApprovedAt: new Date(),
+      agentKmsKeyId: 'mock',
+      builderApproved: true,
+      builderMaxFeeBps: 4,
+      referredBy: 'ref',
+    });
+    mocks.prepareManualExecution.mockResolvedValue({
+      execution: { id: 'order-1' },
+      orders,
+      replayed: false,
+    });
+    mocks.order.mockResolvedValue({
+      status: 'ok',
+      response: { data: { statuses: [{ filled: { oid: 18 } }] } },
+    });
+    const send = (rate: string) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/trading/order',
+        headers: { 'x-hypercoco-account': USER_ADDR, 'x-hypercoco-fee-tenths': rate },
+        payload: { orders, grouping: 'na', idempotencyKey: 'referral-preview-order' },
+      });
+    expect((await send('40')).statusCode).toBe(409);
+    expect(mocks.order).not.toHaveBeenCalled();
+    expect((await send('32')).statusCode).toBe(200);
+    expect(mocks.order.mock.calls[0][0].builder.f).toBe(32);
+    expect(mocks.prepareManualExecution.mock.calls[0][0].feePolicy).toMatchObject({
+      baseTenths: 40,
+      chargedTenths: 32,
+      rebateRate: 0.5,
+    });
+    await app.close();
+  });
+
   it('surfaces HL statuses[].error on POST /api/trading/cancel instead of returning false 200 ok', async () => {
     mocks.cancel.mockResolvedValue({
       status: 'ok',
@@ -121,6 +179,7 @@ describe('P1-5 trade-actions routes: cancel error check, builder fee threshold &
     });
     const app = await buildApp();
     const res = await app.inject({
+      headers: { 'x-hypercoco-account': USER_ADDR },
       method: 'POST',
       url: '/api/trading/cancel',
       payload: { cancels: [{ a: 0, o: 99999 }] },
@@ -146,6 +205,7 @@ describe('P1-5 trade-actions routes: cancel error check, builder fee threshold &
 
     const app = await buildApp();
     const res = await app.inject({
+      headers: { 'x-hypercoco-account': USER_ADDR },
       method: 'POST',
       url: '/api/trading/order',
       payload: {
@@ -208,6 +268,7 @@ describe('P1-5 trade-actions routes: cancel error check, builder fee threshold &
 
     const app = await buildApp();
     const res = await app.inject({
+      headers: { 'x-hypercoco-account': USER_ADDR },
       method: 'POST',
       url: '/api/trading/order',
       payload: {
@@ -237,6 +298,7 @@ describe('P1-5 trade-actions routes: cancel error check, builder fee threshold &
 
     const app = await buildApp();
     const res = await app.inject({
+      headers: { 'x-hypercoco-account': USER_ADDR },
       method: 'POST',
       url: '/api/trading/order',
       payload: {
@@ -292,6 +354,7 @@ describe('P1-5 trade-actions routes: cancel error check, builder fee threshold &
 
     const app = await buildApp();
     const res = await app.inject({
+      headers: { 'x-hypercoco-account': USER_ADDR },
       method: 'POST',
       url: '/api/trading/order',
       payload: {

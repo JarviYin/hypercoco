@@ -198,6 +198,10 @@ export async function recordFailedCopyTrade(args: {
   change: PositionChange;
   triggerType: 'open' | 'close' | 'modify';
   partialActions?: ExecutionResult['actions'];
+  /** Exact still-open base size when an opening partially survived a failed protective workflow. */
+  remainingSizeCoin?: number;
+  /** Explicit null suppresses linking an opening OID whose audit represents the gross, not remaining, fill. */
+  copyOid?: string | null;
   errorMessage: string;
   reasonCode?: string;
 }): Promise<void> {
@@ -206,8 +210,18 @@ export async function recordFailedCopyTrade(args: {
     leverageActionStatus: partialActions ? pickStatus(partialActions, 'updateLeverage') : 'failed',
     orderActionStatus: partialActions ? pickStatus(partialActions, 'order') : 'failed',
     stopLossActionStatus: partialActions ? pickStatus(partialActions, 'stopLoss') : 'failed',
-    copyOid: partialActions ? pickOid(partialActions, 'order') : undefined,
-    filledSizeCoin: partialActions ? filledSize(partialActions) : undefined,
+    copyOid:
+      args.copyOid !== undefined
+        ? args.copyOid
+        : partialActions
+          ? pickOid(partialActions, 'order')
+          : undefined,
+    filledSizeCoin:
+      args.remainingSizeCoin !== undefined
+        ? args.remainingSizeCoin
+        : partialActions
+          ? filledSize(partialActions)
+          : undefined,
     errorMessage,
     reasonCode: args.reasonCode ?? 'COPY_EXECUTION_FAILED',
     requestId: executionId ?? eventKey,

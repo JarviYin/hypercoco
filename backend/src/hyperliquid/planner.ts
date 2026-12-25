@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { prisma } from '../lib/db.js';
 import { env } from '../lib/env.js';
 import { getAccountSummary, getPositions } from './account.js';
+import { feePolicy } from './fees.js';
 import { type CoinMeta, HlTradingClient } from './trading-client.js';
 
 export class NoPositionError extends Error {
@@ -156,10 +157,9 @@ async function resolveBuilderFee(
     where: { address: address.toLowerCase() },
     select: { builderApproved: true, referredBy: true },
   });
-  const builderApproved = userRow?.builderApproved ?? false;
-  if (!builderApproved) return { builderApproved: false, builderFeeBps: 0 };
-  const discount = userRow?.referredBy ? 1 - env.INVITEE_FEE_DISCOUNT : 1;
-  return { builderApproved: true, builderFeeBps: env.HYPERCOCO_BUILDER_FEE_BPS * discount };
+  const policy = feePolicy(userRow?.referredBy);
+  if (!policy || !userRow?.builderApproved) return { builderApproved: false, builderFeeBps: 0 };
+  return { builderApproved: true, builderFeeBps: policy.chargedTenths / 10 };
 }
 
 export async function planTrade(

@@ -6,8 +6,9 @@ import { evaluateStopLossBreach } from '../follows/copy-engine.js';
 import {
   DEFAULT_FOLLOW_V21_CONFIG,
   type FollowV21Config,
-  readFollowV21Configs,
-  writeFollowV21Config,
+  persistRiskConfig,
+  readExecutionConfigs,
+  validatedRiskConfig,
 } from '../follows/follow-config.js';
 import {
   LIVE_COPY_AUTHORIZATION_VERSION_V2,
@@ -324,6 +325,15 @@ async function validateScopeLeverage(scopeSymbols: string[] | null, requested: n
 }
 
 export async function followsRoutes(app: FastifyInstance): Promise<void> {
+  app.setErrorHandler((error, _req, reply) => {
+    const code = error instanceof Error && 'code' in error ? error.code : null;
+    if (code === 'P2025' || code === 'P2002') {
+      return reply
+        .code(409)
+        .send({ error: 'FollowChanged', message: 'Refresh the follow before retrying.' });
+    }
+    return reply.send(error);
+  });
   /** Preview readiness and deterministic risk sizing before the user grants live authorization. */
   app.post('/api/follows/preflight', { preHandler: [requireAuth] }, async (req, reply) => {
     const parsed = liveCopyPreflightSchema.safeParse(req.body);
@@ -497,7 +507,7 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
 
     const existing = await prisma.follow.findUnique({
       where: { userId_smartMoneyId: { userId: user.id, smartMoneyId: lead.id } },
-      select: { state: true, closeManagedCompletedAt: true },
+      select: { id: true, authorizationRevision: true, state: true, closeManagedCompletedAt: true },
     });
     if (existing?.state === 'close_requested' && !existing.closeManagedCompletedAt) {
       return reply.code(409).send({
@@ -506,8 +516,25 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
       });
     }
 
+    const previous = existing
+      ? (await readExecutionConfigs([existing])).get(existing.id)
+      : undefined;
+    if (existing?.authorizationRevision && !previous && !parsed.data.sizingMode) {
+      return reply.code(409).send({ error: 'FollowRiskReauthorizationRequired' });
+    }
+    const v21Config = validatedRiskConfig(
+      extractV21ConfigPatch(parsed.data, {
+        resetFreshSyncedAtOnEnable: true,
+        clearAutoPauseReason: true,
+      }),
+      previous,
+    );
+    if (!v21Config) return reply.code(400).send({ error: 'InvalidRiskConfig' });
     const follow = await prisma.follow.upsert({
-      where: { userId_smartMoneyId: { userId: user.id, smartMoneyId: lead.id } },
+      where: {
+        userId_smartMoneyId: { userId: user.id, smartMoneyId: lead.id },
+        authorizationRevision: existing?.authorizationRevision ?? 0,
+      },
       create: {
         userId: user.id,
         smartMoneyId: lead.id,
@@ -551,13 +578,7 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
     });
     // Funnel milestone: user's first follow (idempotent, once per user).
     void logEventOnce({ type: 'first_follow', userId: user.id });
-    const v21Config = await writeFollowV21Config(
-      follow.id,
-      extractV21ConfigPatch(parsed.data, {
-        resetFreshSyncedAtOnEnable: true,
-        clearAutoPauseReason: true,
-      }),
-    );
+    await persistRiskConfig(follow, v21Config);
     return { follow: { ...follow, ...v21Config, v21Config }, executionMode };
   });
 
@@ -767,7 +788,7 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
 
     // Surface whether copies will actually execute, so the UI can warn "following but
     // not yet active — finish agent onboarding" instead of implying live copying.
-    const v21Configs = await readFollowV21Configs(follows.map((follow) => follow.id));
+    const v21Configs = await readExecutionConfigs(follows);
     const followsWithAudit = follows.map((follow) => {
       const cfg = v21Configs.get(follow.id) ?? { ...DEFAULT_FOLLOW_V21_CONFIG };
       const terminal = auditRowsByFollow.get(follow.id) ?? [];
@@ -947,7 +968,8 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
         ...follow,
         takeProfitPct: follow.takeProfitPct != null ? Number(follow.takeProfitPct) : null,
         ...cfg,
-        v21Config: cfg,
+        riskConfigAvailable: v21Configs.has(follow.id),
+        v21Config: v21Configs.get(follow.id) ?? null,
         counts,
         leadHealth,
         exposureUsd,
@@ -1023,7 +1045,14 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
     const user = await ownedUser(req.user.sub);
     const follow = await prisma.follow.findUnique({
       where: { id: parsed.data.id },
-      select: { userId: true, state: true, enabled: true, liveAuthorizedAt: true },
+      select: {
+        id: true,
+        authorizationRevision: true,
+        userId: true,
+        state: true,
+        enabled: true,
+        liveAuthorizedAt: true,
+      },
     });
     if (!user || !follow || follow.userId !== user.id)
       return reply.code(404).send({ error: 'NotFound' });
@@ -1036,9 +1065,11 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(409).send({ error: 'FollowNotPausable' });
     }
     const updated = await prisma.follow.update({
-      where: { id: parsed.data.id },
-      data: { state: 'paused', pausedAt: new Date() },
+      where: { id: parsed.data.id, authorizationRevision: follow.authorizationRevision },
+      data: { state: 'paused', pausedAt: new Date(), authorizationRevision: { increment: 1 } },
     });
+    const previous = (await readExecutionConfigs([follow])).get(follow.id);
+    if (previous) await persistRiskConfig(updated, previous);
     return { follow: updated };
   });
 
@@ -1069,8 +1100,12 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
     const blockers = readinessBlockers(readiness);
     if (!readiness.canConfirm || blockers.length > 0)
       return reply.code(409).send({ error: 'LiveCopyNotReady', blockers });
+    const prior = (await readExecutionConfigs([follow])).get(follow.id);
+    if (!prior) return reply.code(409).send({ error: 'FollowRiskReauthorizationRequired' });
+    const v21Config = validatedRiskConfig({ lastAutoPauseReason: null }, prior);
+    if (!v21Config) return reply.code(400).send({ error: 'InvalidRiskConfig' });
     const updated = await prisma.follow.update({
-      where: { id: follow.id },
+      where: { id: follow.id, authorizationRevision: follow.authorizationRevision },
       data: {
         enabled: true,
         state: 'active',
@@ -1080,7 +1115,7 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
         authorizationRevision: { increment: 1 },
       },
     });
-    const v21Config = await writeFollowV21Config(follow.id, { lastAutoPauseReason: null });
+    await persistRiskConfig(updated, v21Config);
     return { follow: { ...updated, ...v21Config, v21Config } };
   });
 
@@ -1143,8 +1178,16 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
     const blockers = readinessBlockers(readiness);
     if (!readiness.canConfirm || blockers.length > 0)
       return reply.code(409).send({ error: 'LiveCopyNotReady', blockers });
+    const prior = (await readExecutionConfigs([follow])).get(follow.id);
+    if (!prior && !parsed.data.sizingMode)
+      return reply.code(409).send({ error: 'FollowRiskReauthorizationRequired' });
+    const v21Config = validatedRiskConfig(
+      extractV21ConfigPatch(parsed.data, { clearAutoPauseReason: true }),
+      prior,
+    );
+    if (!v21Config) return reply.code(400).send({ error: 'InvalidRiskConfig' });
     const updated = await prisma.follow.update({
-      where: { id: follow.id },
+      where: { id: follow.id, authorizationRevision: follow.authorizationRevision },
       data: {
         notionalRatio: parsed.data.notionalRatio,
         maxLeverage: parsed.data.maxLeverage,
@@ -1167,10 +1210,7 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
         authorizationRevision: { increment: 1 },
       },
     });
-    const v21Config = await writeFollowV21Config(
-      follow.id,
-      extractV21ConfigPatch(parsed.data, { clearAutoPauseReason: true }),
-    );
+    await persistRiskConfig(updated, v21Config);
     return { follow: { ...updated, ...v21Config, v21Config } };
   });
 
@@ -1213,6 +1253,7 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
         maxLeverage: true,
         stopLossPct: true,
         scopeSymbols: true,
+        authorizationRevision: true,
       },
     });
     if (!user || !follow || follow.userId !== user.id) {
@@ -1253,39 +1294,35 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
         });
       }
     }
-    const needsDbUpdate =
-      body.data.notionalRatio !== undefined ||
-      body.data.maxLeverage !== undefined ||
-      body.data.stopLossPct !== undefined ||
-      body.data.takeProfitPct !== undefined ||
-      body.data.state !== undefined;
-    const updated = needsDbUpdate
-      ? await prisma.follow.update({
-          where: { id: follow.id },
-          data: {
-            ...(body.data.notionalRatio !== undefined
-              ? { notionalRatio: body.data.notionalRatio }
-              : {}),
-            ...(body.data.maxLeverage !== undefined ? { maxLeverage: body.data.maxLeverage } : {}),
-            ...(body.data.stopLossPct !== undefined ? { stopLossPct: body.data.stopLossPct } : {}),
-            ...(body.data.takeProfitPct !== undefined
-              ? { takeProfitPct: body.data.takeProfitPct }
-              : {}),
-            ...(body.data.state === 'active'
-              ? { state: 'active', pausedAt: null, enabled: true }
-              : body.data.state === 'paused'
-                ? { state: 'paused', pausedAt: new Date() }
-                : {}),
-            authorizationRevision: { increment: 1 },
-          },
-        })
-      : await prisma.follow.findUnique({ where: { id: follow.id } });
-    const v21Config = await writeFollowV21Config(
-      follow.id,
+    const prior = (await readExecutionConfigs([follow])).get(follow.id);
+    if (!prior) return reply.code(409).send({ error: 'FollowRiskReauthorizationRequired' });
+    const v21Config = validatedRiskConfig(
       extractV21ConfigPatch(body.data, {
         clearAutoPauseReason: body.data.state === 'active',
       }),
+      prior,
     );
+    if (!v21Config) return reply.code(400).send({ error: 'InvalidRiskConfig' });
+    const updated = await prisma.follow.update({
+      where: { id: follow.id, authorizationRevision: follow.authorizationRevision },
+      data: {
+        ...(body.data.notionalRatio !== undefined
+          ? { notionalRatio: body.data.notionalRatio }
+          : {}),
+        ...(body.data.maxLeverage !== undefined ? { maxLeverage: body.data.maxLeverage } : {}),
+        ...(body.data.stopLossPct !== undefined ? { stopLossPct: body.data.stopLossPct } : {}),
+        ...(body.data.takeProfitPct !== undefined
+          ? { takeProfitPct: body.data.takeProfitPct }
+          : {}),
+        ...(body.data.state === 'active'
+          ? { state: 'active', pausedAt: null, enabled: true }
+          : body.data.state === 'paused'
+            ? { state: 'paused', pausedAt: new Date() }
+            : {}),
+        authorizationRevision: { increment: 1 },
+      },
+    });
+    await persistRiskConfig(updated, v21Config);
     return { follow: { ...updated, ...v21Config, v21Config } };
   });
 
@@ -1361,8 +1398,19 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
     const blockers = readinessBlockers(readiness);
     if (!readiness.canConfirm || blockers.length > 0)
       return reply.code(409).send({ error: 'LiveCopyNotReady', blockers });
+    const prior = (await readExecutionConfigs([follow])).get(follow.id);
+    if (!prior && !body.data.sizingMode)
+      return reply.code(409).send({ error: 'FollowRiskReauthorizationRequired' });
+    const v21Config = validatedRiskConfig(
+      extractV21ConfigPatch(body.data, {
+        resetFreshSyncedAtOnEnable: true,
+        clearAutoPauseReason: true,
+      }),
+      prior,
+    );
+    if (!v21Config) return reply.code(400).send({ error: 'InvalidRiskConfig' });
     const updated = await prisma.follow.update({
-      where: { id: follow.id },
+      where: { id: follow.id, authorizationRevision: follow.authorizationRevision },
       data: {
         notionalRatio: body.data.notionalRatio,
         maxLeverage: body.data.maxLeverage,
@@ -1378,13 +1426,7 @@ export async function followsRoutes(app: FastifyInstance): Promise<void> {
         authorizationRevision: { increment: 1 },
       },
     });
-    const v21Config = await writeFollowV21Config(
-      follow.id,
-      extractV21ConfigPatch(body.data, {
-        resetFreshSyncedAtOnEnable: true,
-        clearAutoPauseReason: true,
-      }),
-    );
+    await persistRiskConfig(updated, v21Config);
     return {
       follow: { ...updated, ...v21Config, v21Config },
       effectiveMaxLeverage: leverage.effectiveMaxLeverage,

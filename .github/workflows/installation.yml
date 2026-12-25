@@ -1,0 +1,67 @@
+name: Fresh install check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: hypercoco_test
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U ci -d hypercoco_test" --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/hypercoco_test
+      REDIS_URL: redis://127.0.0.1:6379
+      PUBLIC_WEB_URL: https://terminal.example.org
+      FRONTEND_ORIGIN: https://terminal.example.org
+      EXECUTOR_MODE: simulated
+      COPY_ENGINE_MODE: shadow
+      ENABLE_SCHEDULER: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm run db:generate
+      - run: npm run db:migrate:deploy
+      - run: npm run build
+      - name: Check schema, Redis and allowed login origin
+        env:
+          NODE_ENV: production
+        run: |
+          node scripts/init-local-env.mjs
+          node dist/index.js &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --retry 12 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:3000/health/deploy
+          curl -fsS -H "Origin: $FRONTEND_ORIGIN" -D headers.txt -o /dev/null http://127.0.0.1:3000/api/auth/nonce
+          grep -Fi "access-control-allow-origin: $FRONTEND_ORIGIN" headers.txt
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import { assertSiweMessageShape } from './dist/auth/siwe.js'
+          const uri = process.env.PUBLIC_WEB_URL
+          const msg = { uri, domain: new URL(uri).host, chainId: 42161, issuedAt: new Date().toISOString() }
+          assertSiweMessageShape(msg)
+          assert.throws(() => assertSiweMessageShape({ ...msg, uri: 'https://other.example.org' }))
+          process.exit(0)
+          NODE

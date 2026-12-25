@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { getAccountSummary, getPositions } from '../hyperliquid/account.js';
 import { ExecutorError } from '../hyperliquid/confirm-gate.js';
 import { type ExecutionResult, executePlan } from '../hyperliquid/executor.js';
+import { feePolicy, feeSnapshot } from '../hyperliquid/fees.js';
 import {
   NoPositionError,
   type TradePlan,
@@ -45,7 +46,7 @@ import {
   DEFAULT_FOLLOW_V21_CONFIG,
   type FollowV21Config,
   markFollowFreshSynced,
-  readFollowV21Configs,
+  readExecutionConfigs,
   writeFollowV21Config,
 } from './follow-config.js';
 import {
@@ -101,6 +102,12 @@ import { isRiskIncreaseWithinScope } from './theme-scope.js';
 
 const SNAPSHOT_TTL_S = 3600; // lead snapshot lives 1h between ticks
 const snapKey = (addr: string): string => `copyeng:lead:${addr.toLowerCase()}`;
+// A lead can have followers with different transient read failures. Advancing
+// one shared cursor after only some have acted makes a later change ambiguous
+// for the followers that already executed. Keep each consent's cursor
+// independent and retain the old lead key only as a one-time migration seed.
+export const followSnapshotKey = (followId: string, addr: string): string =>
+  `copyeng:follow:${followId}:lead:${addr.toLowerCase()}`;
 
 const TICK_LOCK_KEY = 'copyeng:tick:lock';
 export const leadLockKey = (addr: string): string => `copyeng:lock:${addr.toLowerCase()}`;
@@ -301,27 +308,37 @@ async function autoPauseFollowForGuardrail(args: {
   detailMessage: string;
 }): Promise<void> {
   const { follow, followConfig, leadAddr, coin, reasonCode, detailMessage } = args;
-  await prisma.follow
+  const pauseResult = await prisma.follow
     .updateMany({
-      where: { id: follow.id, state: 'active' },
-      data: { state: 'paused', pausedAt: new Date() },
+      where: {
+        id: follow.id,
+        state: 'active',
+        authorizationRevision: follow.authorizationRevision,
+      },
+      data: { state: 'paused', pausedAt: new Date(), authorizationRevision: { increment: 1 } },
     })
     .catch((err) => {
       logger.warn(
         { followId: follow.id, reasonCode, err: (err as Error).message },
         'copy-engine: failed to persist guardrail auto-pause state',
       );
+      return { count: 0 };
     });
+  if (pauseResult.count !== 1) return;
+  const nextRevision = follow.authorizationRevision + 1;
   follow.state = 'paused';
+  follow.authorizationRevision = nextRevision;
   if (followConfig) {
     followConfig.lastAutoPauseReason = reasonCode;
   }
-  await writeFollowV21Config(follow.id, { lastAutoPauseReason: reasonCode }).catch((err) => {
-    logger.warn(
-      { followId: follow.id, reasonCode, err: (err as Error).message },
-      'copy-engine: failed to persist lastAutoPauseReason',
-    );
-  });
+  await writeFollowV21Config(follow.id, { lastAutoPauseReason: reasonCode }, nextRevision).catch(
+    (err) => {
+      logger.warn(
+        { followId: follow.id, reasonCode, err: (err as Error).message },
+        'copy-engine: failed to persist lastAutoPauseReason',
+      );
+    },
+  );
   const notifyKey = `follow:notify:autopause:${follow.id}:${reasonCode}`;
   const acquired = await redis
     .set(notifyKey, '1', 'EX', GUARDRAIL_NOTIFY_TTL_S, 'NX')
@@ -480,7 +497,7 @@ async function runCopyEngineLocked(): Promise<void> {
     },
     include: {
       smartMoney: { select: { address: true, maxDrawdown30d: true, lastSyncedAt: true } },
-      user: { select: { id: true, address: true } },
+      user: { select: { id: true, address: true, referredBy: true } },
     },
   });
 
@@ -502,7 +519,7 @@ async function runCopyEngineLocked(): Promise<void> {
   const activeAndPaused = follows.filter(
     (follow) => follow.enabled && follow.state !== 'close_requested',
   );
-  const v21Configs = await readFollowV21Configs(activeAndPaused.map((follow) => follow.id));
+  const v21Configs = await readExecutionConfigs(activeAndPaused);
 
   // Group follows by lead address so each lead is fetched once per tick.
   const byLead = new Map<string, typeof activeAndPaused>();
@@ -556,9 +573,6 @@ async function runCopyEngineLocked(): Promise<void> {
       };
 
       const current: LeadPositionSnapshot[] = buildLeadPositionSnapshots(positions);
-
-      const currentMap = toSnapshotMap(current);
-      const prevRaw = await redis.get(snapKey(leadAddr));
 
       // Optional one-time fresh-position sync (< 3% mark-vs-entry drift, up to maxOpenPositions).
       for (const f of leadFollows) {
@@ -625,138 +639,17 @@ async function runCopyEngineLocked(): Promise<void> {
             if (recorded) signals++;
           }
         }
-        await markFollowFreshSynced(f.id);
+        await markFollowFreshSynced(f.id, f.authorizationRevision);
         cfg.freshSyncedAt = new Date().toISOString();
       }
 
-      // First observation: seed only. We must NOT treat pre-existing
-      // positions as fresh "open" events (would copy stale exposure).
-      if (!prevRaw) {
-        await redis.set(
-          snapKey(leadAddr),
-          JSON.stringify(createLeadSnapshot(currentMap)),
-          'EX',
-          SNAPSHOT_TTL_S,
-        );
-        consecutiveLeadFailures.delete(leadAddr);
-        logger.info(
-          { leadAddr, positions: current.length },
-          'copy-engine: seeded lead baseline — first observation does NOT fire. ' +
-            'Open/close the lead position now; the NEXT tick mirrors the change.',
-        );
-        continue;
-      }
-
-      const prev = decodeLeadSnapshot(prevRaw);
-      const changes = diffPositions(prev.positions, current);
-      if (changes.length === 0) {
-        await redis.set(
-          snapKey(leadAddr),
-          JSON.stringify(createLeadSnapshot(currentMap)),
-          'EX',
-          SNAPSHOT_TTL_S,
-        );
-        consecutiveLeadFailures.delete(leadAddr);
-        continue;
-      }
-
-      const hasRiskIncrease = changes.some(
-        (c) => c.type === 'open' || c.type === 'increase' || c.type === 'flip',
+      signals += await processLeadChanges(
+        leadAddr,
+        leadFollows,
+        current,
+        v21Configs,
+        loadLeadEquity,
       );
-      const leadEquity = hasRiskIncrease ? await loadLeadEquity() : 0;
-      let anyFollowerSummaryFailed = false;
-
-      for (const f of leadFollows) {
-        // A follow may be authorized between two lead polls. The first poll
-        // after consent is a baseline, not proof that the observed change
-        // happened after the user authorized real-money execution.
-        if (!f.liveAuthorizedAt || prev.observedAt < f.liveAuthorizedAt.getTime()) {
-          logger.info(
-            { followId: f.id, leadAddr },
-            'copy-engine: authorized follow baseline established; pre-consent change skipped',
-          );
-          continue;
-        }
-        const cfg = v21Configs.get(f.id);
-        let followerEquity = 0;
-        let followerAvailMargin = 0;
-        let followerSummaryOk = !hasRiskIncrease;
-        if (hasRiskIncrease) {
-          const basis = await fetchFollowerSizingBasis(f.user.address);
-          if (basis.ok) {
-            followerEquity = basis.equityUsd;
-            followerAvailMargin = basis.availableMarginUsd;
-            followerSummaryOk = true;
-          } else {
-            anyFollowerSummaryFailed = true;
-            logger.warn(
-              { err: basis.error, follower: f.user.address, followId: f.id },
-              'copy-engine: follower summary fetch failed; skipping risk-increasing opens to retry next tick',
-            );
-          }
-        }
-
-        for (const ch of changes) {
-          const isRiskIncrease = ch.type === 'open' || ch.type === 'increase' || ch.type === 'flip';
-          // Never drop exits when follower summary fails, and never record fake
-          // followerEquity=0 skipped trades on transient summary blips.
-          if (isRiskIncrease && !followerSummaryOk) {
-            continue;
-          }
-          const eventKey = copyEventKey({
-            followId: f.id,
-            leadAddress: leadAddr,
-            previousRevision: prev.revision,
-            currentPositions: currentMap,
-            change: ch,
-          });
-          const sizing = isRiskIncrease
-            ? computeTargetSize({
-                leadNotionalUsd: ch.notionalUsd,
-                leadEquityUsd: leadEquity,
-                followerEquityUsd: followerEquity,
-                availableMarginUsd: followerAvailMargin,
-                leadLeverage: ch.leverage,
-                notionalRatio: Number(f.notionalRatio),
-                followerMaxLeverage: f.maxLeverage,
-                allowMinFloorLift: true,
-                sizingMode: cfg?.sizingMode,
-                fixedOrderUsd: cfg?.fixedOrderUsd,
-              })
-            : computeTargetSize({
-                leadNotionalUsd: 0,
-                leadEquityUsd: 1,
-                followerEquityUsd: 1,
-                leadLeverage: ch.leverage,
-                notionalRatio: Number(f.notionalRatio),
-                followerMaxLeverage: f.maxLeverage,
-              });
-
-          const recorded = await handleLiveCopy({
-            follow: f,
-            leadAddr,
-            change: ch,
-            sizing,
-            followerEquityUsd: followerEquity,
-            availableMarginUsd: followerAvailMargin,
-            eventKey,
-            followConfig: cfg,
-          });
-          if (recorded) signals++;
-        }
-      }
-      // Advance snapshot ONLY if every follower's account summary succeeded;
-      // otherwise retain the previous snapshot so transient summary failures
-      // retry cleanly next tick (already-processed followers stay idempotent
-      // via stable copyEventKey).
-      if (!anyFollowerSummaryFailed) {
-        await redis.set(
-          snapKey(leadAddr),
-          JSON.stringify(createLeadSnapshot(currentMap)),
-          'EX',
-          SNAPSHOT_TTL_S,
-        );
-      }
       consecutiveLeadFailures.delete(leadAddr);
     } catch (err) {
       const m = sanitizeUpstreamError(err);
@@ -884,111 +777,18 @@ export async function runCopyEngineForLead(leadAddr: string): Promise<void> {
       },
       include: {
         smartMoney: { select: { address: true, maxDrawdown30d: true, lastSyncedAt: true } },
-        user: { select: { id: true, address: true } },
+        user: { select: { id: true, address: true, referredBy: true } },
       },
     });
     if (leadFollows.length === 0) return;
-    const v21Configs = await readFollowV21Configs(leadFollows.map((f) => f.id));
+    const v21Configs = await readExecutionConfigs(leadFollows);
     const positions = await getPositions(target, undefined, { strictStock: true });
     const current: LeadPositionSnapshot[] = buildLeadPositionSnapshots(positions);
-    const currentMap = toSnapshotMap(current);
-    const prevRaw = await redis.get(snapKey(target));
-    if (!prevRaw) {
-      await redis.set(
-        snapKey(target),
-        JSON.stringify(createLeadSnapshot(currentMap)),
-        'EX',
-        SNAPSHOT_TTL_S,
-      );
-      return;
-    }
-    const prev = decodeLeadSnapshot(prevRaw);
-    const changes = diffPositions(prev.positions, current);
-    if (changes.length === 0) {
-      await redis.set(
-        snapKey(target),
-        JSON.stringify(createLeadSnapshot(currentMap)),
-        'EX',
-        SNAPSHOT_TTL_S,
-      );
-      return;
-    }
-    const hasRiskIncrease = changes.some(
-      (c) => c.type === 'open' || c.type === 'increase' || c.type === 'flip',
-    );
-    const leadEquity = hasRiskIncrease ? Number((await getAccountSummary(target)).totalEquity) : 0;
-    let anyFollowerSummaryFailed = false;
-    for (const f of leadFollows) {
-      if (!f.liveAuthorizedAt || prev.observedAt < f.liveAuthorizedAt.getTime()) continue;
-      const cfg = v21Configs.get(f.id);
-      let followerEquity = 0;
-      let followerAvailMargin = 0;
-      let followerSummaryOk = !hasRiskIncrease;
-      if (hasRiskIncrease) {
-        const basis = await fetchFollowerSizingBasis(f.user.address);
-        if (basis.ok) {
-          followerEquity = basis.equityUsd;
-          followerAvailMargin = basis.availableMarginUsd;
-          followerSummaryOk = true;
-        } else {
-          anyFollowerSummaryFailed = true;
-          logger.warn(
-            { err: basis.error, follower: f.user.address, followId: f.id, leadAddr: target },
-            'ws-mirror: follower summary fetch failed; skipping risk-increasing opens to retry cleanly',
-          );
-        }
-      }
-      for (const ch of changes) {
-        const isRiskIncrease = ch.type === 'open' || ch.type === 'increase' || ch.type === 'flip';
-        if (isRiskIncrease && !followerSummaryOk) continue;
-        const eventKey = copyEventKey({
-          followId: f.id,
-          leadAddress: target,
-          previousRevision: prev.revision,
-          currentPositions: currentMap,
-          change: ch,
-        });
-        const sizing = isRiskIncrease
-          ? computeTargetSize({
-              leadNotionalUsd: ch.notionalUsd,
-              leadEquityUsd: leadEquity,
-              followerEquityUsd: followerEquity,
-              availableMarginUsd: followerAvailMargin,
-              leadLeverage: ch.leverage,
-              notionalRatio: Number(f.notionalRatio),
-              followerMaxLeverage: f.maxLeverage,
-              allowMinFloorLift: true,
-              sizingMode: cfg?.sizingMode,
-              fixedOrderUsd: cfg?.fixedOrderUsd,
-            })
-          : computeTargetSize({
-              leadNotionalUsd: 0,
-              leadEquityUsd: 1,
-              followerEquityUsd: 1,
-              leadLeverage: ch.leverage,
-              notionalRatio: Number(f.notionalRatio),
-              followerMaxLeverage: f.maxLeverage,
-            });
-        await handleLiveCopy({
-          follow: f,
-          leadAddr: target,
-          change: ch,
-          sizing,
-          followerEquityUsd: followerEquity,
-          availableMarginUsd: followerAvailMargin,
-          eventKey,
-          followConfig: cfg,
-        });
-      }
-    }
-    if (!anyFollowerSummaryFailed) {
-      await redis.set(
-        snapKey(target),
-        JSON.stringify(createLeadSnapshot(currentMap)),
-        'EX',
-        SNAPSHOT_TTL_S,
-      );
-    }
+    let cachedEquity: number | undefined;
+    await processLeadChanges(target, leadFollows, current, v21Configs, async () => {
+      cachedEquity ??= Number((await getAccountSummary(target)).totalEquity);
+      return cachedEquity;
+    });
   } catch (err) {
     logger.warn(
       { leadAddr: target, err: (err as Error).message },
@@ -1001,6 +801,108 @@ export async function runCopyEngineForLead(leadAddr: string): Promise<void> {
       // PX expiry backstop
     }
   }
+}
+
+/** Polling and WS hold the same lead lock. Each follow advances independently. */
+async function processLeadChanges(
+  leadAddr: string,
+  follows: readonly CopyFollow[],
+  current: LeadPositionSnapshot[],
+  configs: Map<string, FollowV21Config>,
+  loadLeadEquity: () => Promise<number>,
+) {
+  const currentMap = toSnapshotMap(current);
+  const observed = JSON.stringify(createLeadSnapshot(currentMap));
+  const legacy = await redis.get(snapKey(leadAddr));
+  let signals = 0;
+  let failure: unknown;
+  for (const follow of follows) {
+    try {
+      const key = followSnapshotKey(follow.id, leadAddr);
+      const own = await redis.get(key);
+      const raw = own ?? legacy;
+      const prev = raw ? decodeLeadSnapshot(raw) : null;
+      if (
+        !prev ||
+        !follow.liveAuthorizedAt ||
+        prev.observedAt < follow.liveAuthorizedAt.getTime()
+      ) {
+        await redis.set(key, observed, 'EX', SNAPSHOT_TTL_S);
+        continue;
+      }
+      // Preserve the original baseline even if the first attempt fails during
+      // migration and another follower advances the legacy cursor.
+      if (!own && legacy) await redis.set(key, legacy, 'EX', SNAPSHOT_TTL_S);
+      const config = configs.get(follow.id);
+      const changes = diffPositions(prev.positions, current);
+      const increases = (ch: PositionChange) => ch.type === 'open' || ch.type === 'increase';
+      changes.sort((a, b) => Number(increases(a)) - Number(increases(b)));
+      let equity = 0;
+      let available = 0;
+      let leadEquity: number | undefined;
+      let retry = false;
+      for (const change of changes) {
+        // A flip sizes its new side only after its reduction is verified.
+        const needsSizing = increases(change) && follow.state === 'active' && !!config;
+        if (needsSizing && leadEquity === undefined) {
+          const basis = await fetchFollowerSizingBasis(follow.user.address);
+          if (!basis.ok) {
+            logger.warn(
+              { followId: follow.id, err: basis.error },
+              'copy-engine: sizing unavailable, keeping prior cursor',
+            );
+            retry = true;
+            break;
+          }
+          leadEquity = await loadLeadEquity();
+          equity = basis.equityUsd;
+          available = basis.availableMarginUsd;
+        }
+        const eventKey = copyEventKey({
+          followId: follow.id,
+          leadAddress: leadAddr,
+          previousRevision: prev.revision,
+          currentPositions: currentMap,
+          change,
+        });
+        const sizing = computeTargetSize({
+          leadNotionalUsd: needsSizing ? change.notionalUsd : 0,
+          leadEquityUsd: leadEquity ?? 1,
+          followerEquityUsd: needsSizing ? equity : 1,
+          availableMarginUsd: needsSizing ? available : undefined,
+          leadLeverage: change.leverage,
+          notionalRatio: Number(follow.notionalRatio),
+          followerMaxLeverage: follow.maxLeverage,
+          allowMinFloorLift: needsSizing,
+          sizingMode: config?.sizingMode,
+          fixedOrderUsd: config?.fixedOrderUsd,
+        });
+        if (
+          await handleLiveCopy({
+            follow,
+            leadAddr,
+            change,
+            sizing,
+            followerEquityUsd: equity,
+            availableMarginUsd: available,
+            eventKey,
+            followConfig: config,
+          })
+        )
+          signals++;
+      }
+      if (!retry) await redis.set(key, observed, 'EX', SNAPSHOT_TTL_S);
+    } catch (err) {
+      failure = err;
+      logger.warn(
+        { followId: follow.id, err: sanitizeUpstreamError(err) },
+        'copy-engine: follow pass failed',
+      );
+    }
+  }
+  if (failure) throw failure;
+  await redis.set(snapKey(leadAddr), observed, 'EX', SNAPSHOT_TTL_S);
+  return signals;
 }
 
 async function markCloseRequestsBlocked(blockerCode: string, errorMessage: string): Promise<void> {
@@ -1038,7 +940,7 @@ type CopyFollow = Awaited<
     typeof prisma.follow.findMany<{
       include: {
         smartMoney: { select: { address: true; maxDrawdown30d: true; lastSyncedAt: true } };
-        user: { select: { id: true; address: true } };
+        user: { select: { id: true; address: true; referredBy: true } };
       };
     }>
   >
@@ -1263,12 +1165,25 @@ function storedResult(value: unknown): ExecutionResult | null {
 async function isCurrentLiveAuthorization(follow: CopyFollow, allowExit = false): Promise<boolean> {
   const current = await prisma.follow.findUnique({
     where: { id: follow.id },
-    select: { enabled: true, state: true, liveAuthorizedAt: true, liveAuthorizationVersion: true },
+    select: {
+      enabled: true,
+      state: true,
+      liveAuthorizedAt: true,
+      liveAuthorizationVersion: true,
+      authorizationRevision: true,
+    },
   });
-  const allowsThisAction = current?.enabled || (allowExit && current?.state === 'close_requested');
+  // An in-memory Follow was loaded at the start of a tick. Re-read it at the
+  // execution boundary: a user can pause or replace consent while planning is
+  // in progress. Reductions for an explicit close request remain allowed.
+  const allowsThisAction = allowExit
+    ? current?.enabled || current?.state === 'close_requested'
+    : current?.enabled && current?.state === 'active';
   return Boolean(
-    allowsThisAction &&
+    current != null &&
+      allowsThisAction &&
       current.liveAuthorizationVersion === follow.liveAuthorizationVersion &&
+      current.authorizationRevision === follow.authorizationRevision &&
       isSupportedLiveAuthorizationVersion(current.liveAuthorizationVersion) &&
       current.liveAuthorizedAt &&
       follow.liveAuthorizedAt &&
@@ -1310,6 +1225,7 @@ async function prepareDurableCopyExecution(args: {
         eventKey: args.eventKey,
         followId: args.follow.id,
         leadAddress: args.follow.smartMoney.address.toLowerCase(),
+        feePolicy: await feeSnapshot(feePolicy(args.follow.user.referredBy)),
       },
     });
   } catch (err) {
@@ -1419,7 +1335,9 @@ function requireRealExecution(result: ExecutionResult): void {
 async function engineManagedPosition(
   followId: string,
   coin: string,
-): Promise<ManagedPositionResult & { lastOpenExpectedPrice: number | null }> {
+): Promise<
+  ManagedPositionResult & { lastOpenExpectedPrice: number | null; hasUnprotectedExposure: boolean }
+> {
   const rows = await prisma.copyTrade.findMany({
     where: { followId, coin, orderActionStatus: 'ok' },
     orderBy: [{ triggeredAt: 'asc' }, { id: 'asc' }],
@@ -1430,6 +1348,7 @@ async function engineManagedPosition(
       triggerType: true,
       filledSizeCoin: true,
       expectedPrice: true,
+      reasonCode: true,
       triggeredAt: true,
     },
   });
@@ -1444,7 +1363,14 @@ async function engineManagedPosition(
       }
     }
   }
-  return { ...managedPositionsFromRows(rows), lastOpenExpectedPrice };
+  const result = managedPositionsFromRows(rows);
+  return {
+    ...result,
+    lastOpenExpectedPrice,
+    hasUnprotectedExposure:
+      result.positions.has(coin) &&
+      rows.some((row) => row.reasonCode === 'STOPLOSS_FAILED_REMAINING_EXPOSURE'),
+  };
 }
 
 async function accountManagedPosition(
@@ -1533,9 +1459,7 @@ export async function enforceContinuousStopLoss(
   if (activeFollows.length === 0) return 0;
   const v21Configs =
     v21ConfigsArg ??
-    (await readFollowV21Configs(activeFollows.map((f) => f.id)).catch(
-      () => new Map<string, FollowV21Config>(),
-    ));
+    (await readExecutionConfigs(activeFollows).catch(() => new Map<string, FollowV21Config>()));
   const positionsCache = new Map<string, Awaited<ReturnType<typeof getPositions>>>();
   let triggeredCount = 0;
 
@@ -1882,13 +1806,52 @@ async function handleLiveCopy(args: {
       });
       return true;
     }
+    // Do not reuse the zero-sized reduction plan for the opposite side.
+    // Only size it after rechecking the exchange and post-close collateral.
+    let nextSizing = sizing;
+    let equity = followerEquityUsd;
+    let available = availableMarginUsd;
+    if (followConfig && follow.state !== 'paused') {
+      const positions = await getPositions(follow.user.address, undefined, {
+        strictStock: true,
+      }).catch(() => null);
+      const flat =
+        positions && !positions.some((p) => p.coin === ch.coin && Math.abs(Number(p.size)) > 0);
+      const basis = flat ? await fetchFollowerSizingBasis(follow.user.address) : null;
+      const lead = basis?.ok ? await getAccountSummary(leadAddr).catch(() => null) : null;
+      if (!flat || !basis?.ok || !lead) {
+        await recordSkippedCopyTrade({
+          followId: follow.id,
+          eventKey: `${eventKey}:flip-open`,
+          change: ch,
+          triggerType: 'open',
+          reasonCode: 'FLIP_OPEN_UNVERIFIED',
+          reason: 'flip open skipped: flat position or updated account equity unavailable',
+        });
+        return true;
+      }
+      equity = basis.equityUsd;
+      available = basis.availableMarginUsd;
+      nextSizing = computeTargetSize({
+        leadNotionalUsd: ch.notionalUsd,
+        leadEquityUsd: Number(lead.totalEquity),
+        followerEquityUsd: equity,
+        availableMarginUsd: available,
+        leadLeverage: ch.leverage,
+        notionalRatio: Number(follow.notionalRatio),
+        followerMaxLeverage: follow.maxLeverage,
+        allowMinFloorLift: true,
+        sizingMode: followConfig.sizingMode,
+        fixedOrderUsd: followConfig.fixedOrderUsd,
+      });
+    }
     return handleLiveCopy({
       follow,
       leadAddr,
       change: { ...ch, type: 'open', prevSize: 0 },
-      sizing,
-      followerEquityUsd,
-      availableMarginUsd,
+      sizing: nextSizing,
+      followerEquityUsd: equity,
+      availableMarginUsd: available,
       eventKey: `${eventKey}:flip-open`,
       followConfig,
     });
@@ -1920,6 +1883,21 @@ async function handleLiveCopy(args: {
       triggerType,
       reason: 'follow paused: new risk is disabled; reductions remain enabled',
       reasonCode: 'FOLLOW_PAUSED',
+    });
+    return true;
+  }
+
+  // Execution configuration is deliberately fail-closed for new exposure.
+  // A missing/corrupt risk configuration must never inherit permissive
+  // defaults, while the close/decrease branch above remains available.
+  if (!followConfig) {
+    await recordSkippedCopyTrade({
+      followId: follow.id,
+      eventKey,
+      change: ch,
+      triggerType,
+      reason: 'risk configuration is unavailable: new exposure is disabled until it is restored',
+      reasonCode: 'RISK_CONFIG_UNAVAILABLE',
     });
     return true;
   }
@@ -2131,6 +2109,17 @@ async function handleLiveCopy(args: {
           : managedPos.side === ch.side
             ? managedPos.managedSize
             : null;
+    if (managed.hasUnprotectedExposure) {
+      await recordSkippedCopyTrade({
+        followId: follow.id,
+        eventKey,
+        change: ch,
+        triggerType,
+        reason: `unprotected residual ${ch.coin} exposure must be closed or reconciled before increasing risk`,
+        reasonCode: 'UNPROTECTED_EXPOSURE',
+      });
+      return true;
+    }
     const freshEntryFromScaleIn = ch.type === 'increase' && !existing && managedSize === 0;
 
     if ((ch.type === 'open' || freshEntryFromScaleIn) && followConfig?.maxOpenPositions) {
@@ -2350,7 +2339,23 @@ async function handleLiveCopy(args: {
 
   // 7. Execute the claimed immutable plan and write both ledgers.
   try {
-    const result = await executePlan(durable.plan);
+    const result = await executePlan(durable.plan, {
+      stillAuthorized: () => isCurrentLiveAuthorization(follow),
+      persistFill: async (filledSize, oid) => {
+        // A late checkpoint must never overwrite a terminal or reconciled result.
+        await prisma.tradeExecution.updateMany({
+          where: { id: durable.executionId, status: 'submitting' },
+          data: {
+            acceptedAt: new Date(),
+            response: {
+              actions: [
+                { step: 'order', status: 'ok', filledSize, ...(oid == null ? {} : { oid }) },
+              ],
+            },
+          },
+        });
+      },
+    });
     requireRealExecution(result);
     const completed = await completeTradeExecution(durable.executionId, result);
     if (completed.status !== 'filled') {
@@ -2393,12 +2398,18 @@ async function handleLiveCopy(args: {
     // naked position would strand. Every other failure here (no-fill, plan error,
     // or NAKED_POSITION_EMERGENCY_CLOSED = already flat) records order:'failed' and
     // is correctly treated as not-held.
-    const filledButUnprotected = err instanceof ExecutorError && err.code === 'STOPLOSS_FAILED';
+    const failedExposure = err instanceof ExecutorError ? err.exposure : undefined;
+    const remainingExposure = failedExposure
+      ? Math.max(0, failedExposure.filledSize - failedExposure.closedSize)
+      : 0;
+    const filledButUnprotected =
+      err instanceof ExecutorError && err.code === 'STOPLOSS_FAILED' && remainingExposure > 0;
     const needsReconciliation = executionNeedsReconciliation(err);
     await failTradeExecution(durable.executionId, {
       code: err instanceof ExecutorError ? err.code : 'COPY_EXECUTION_FAILED',
       message: m,
       needsReconciliation,
+      ...(failedExposure ? { exposure: failedExposure } : {}),
     });
     await recordFailedCopyTrade({
       followId: follow.id,
@@ -2408,10 +2419,21 @@ async function handleLiveCopy(args: {
       triggerType,
       partialActions: filledButUnprotected
         ? [
-            { step: 'order', status: 'ok' },
+            {
+              step: 'order',
+              status: 'ok',
+              oid: failedExposure?.oid,
+              filledSize: remainingExposure,
+            },
             { step: 'stopLoss', status: 'failed' },
           ]
         : undefined,
+      // Keep the ownership ledger aligned to exposure that remains after the
+      // emergency IOC. Gross opening fills would overstate what we may later
+      // reduce and must not be sent to the ordinary fill-audit path.
+      remainingSizeCoin: filledButUnprotected ? remainingExposure : undefined,
+      copyOid: filledButUnprotected ? null : undefined,
+      reasonCode: filledButUnprotected ? 'STOPLOSS_FAILED_REMAINING_EXPOSURE' : undefined,
       errorMessage: `execute failed: ${m}`,
     });
     await notifyCopyTradeFailed({
