@@ -21,8 +21,6 @@ jobs:
       NODE_ENV: test
       DATABASE_URL: postgresql://ci:ci@localhost:5432/hypercoco
       REDIS_URL: redis://localhost:6379
-      JWT_SECRET: ci-jwt-secret-at-least-32-characters-long
-      AGENT_KEY_ENC_SECRET: ci-agent-key-secret-at-least-32-characters
     steps:
       - uses: actions/checkout@v4
 

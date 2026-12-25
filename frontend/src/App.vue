@@ -154,7 +154,7 @@ watch(isAuthenticated, (authed) => {
         </div>
 
         <div class="header-actions">
-          <el-button v-if="entry.show" type="primary" size="small" class="entry-btn" @click="router.push(entry.to)">
+          <el-button v-if="entry.show && route.path !== '/onboard'" type="primary" size="small" class="entry-btn" @click="router.push(entry.to)">
             {{ entry.label }}
           </el-button>
           <button
@@ -258,5 +258,6 @@ watch(isAuthenticated, (authed) => {
 .hl-sep { color: var(--hc-faint); }
 .hl-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--hc-accent); flex-shrink: 0; }
 .router-view-container { position: relative; }
+@media (max-width: 480px) { .brand-word { display: none; } .header-content { gap: 4px; } .header-actions { gap: 4px; } }
 @media (max-width: 640px) { .palette-btn, .lead-btn, .version-tag { display: none; } .brand-word { font-size: 13.5px; } }
 </style>

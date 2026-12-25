@@ -52,6 +52,12 @@ export const manualOrderRequestSchema = z
 
 export type ManualOrder = z.infer<typeof manualOrderSchema> & { c?: `0x${string}` };
 export type ManualOrderRequest = z.infer<typeof manualOrderRequestSchema>;
+export interface ManualFeePolicySnapshot {
+  builder: string;
+  baseTenths: number;
+  chargedTenths: number;
+  referrer: string | null;
+}
 
 function json(value: unknown): Prisma.InputJsonValue {
   return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
@@ -126,6 +132,8 @@ export async function prepareManualExecution(input: {
   userId: string;
   request: ManualOrderRequest;
   network: 'mainnet' | 'testnet';
+  /** Persisted audit context only. It intentionally does not change the request hash or cloids. */
+  feePolicy?: ManualFeePolicySnapshot | null;
 }): Promise<PreparedManualExecution> {
   const planId = manualPlanId(input.userId, input.request.idempotencyKey);
   const requestHash = manualRequestHash(input.userId, input.request);
@@ -146,6 +154,7 @@ export async function prepareManualExecution(input: {
           grouping: input.request.grouping,
           idempotencyKey: input.request.idempotencyKey,
           orders,
+          ...(input.feePolicy == null ? {} : { feePolicy: input.feePolicy }),
         }),
       },
     });
@@ -207,7 +216,15 @@ export async function failManualExecution(
 }
 
 export function replayManualExecution(execution: TradeExecution): unknown {
-  if (execution.status === 'accepted' && execution.response != null) return execution.response;
+  // Reconciliation can advance an already accepted request to `filled`. Both
+  // are completed exchange submissions and must replay their durable receipt,
+  // never look like a request that is still in flight.
+  if (
+    (execution.status === 'accepted' || execution.status === 'filled') &&
+    execution.response != null
+  ) {
+    return execution.response;
+  }
   if (execution.status === 'failed') {
     throw new ManualExecutionConflict(
       'ORDER_PREVIOUSLY_FAILED',

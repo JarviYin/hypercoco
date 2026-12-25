@@ -82,13 +82,22 @@ export async function completeTradeExecution(
 
 export async function failTradeExecution(
   executionId: string,
-  input: { code: string; message: string; needsReconciliation?: boolean },
+  input: {
+    code: string;
+    message: string;
+    needsReconciliation?: boolean;
+    exposure?: { filledSize: number; oid?: number; closedSize: number; closeOid?: number };
+  },
 ): Promise<void> {
   await prisma.tradeExecution.update({
     where: { id: executionId },
     data: {
       status: input.needsReconciliation ? 'needs_reconciliation' : 'failed',
-      response: json({ error: input.code, message: input.message }),
+      response: json({
+        error: input.code,
+        message: input.message,
+        ...(input.exposure == null ? {} : { exposure: input.exposure }),
+      }),
       failedAt: new Date(),
     },
   });

@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   findCopyTrades: vi.fn(),
   findCopyTrade: vi.fn(),
   redisGet: vi.fn(),
+  redisMget: vi.fn(),
   redisSet: vi.fn(),
   redisEval: vi.fn(),
   getPositions: vi.fn(),
@@ -50,7 +51,7 @@ vi.mock('../src/lib/db.js', () => ({
 }));
 vi.mock('../src/lib/env.js', () => ({ env: mocks.env }));
 vi.mock('../src/lib/redis.js', () => ({
-  redis: { get: mocks.redisGet, set: mocks.redisSet, eval: mocks.redisEval },
+  redis: { get: mocks.redisGet, mget: mocks.redisMget, set: mocks.redisSet, eval: mocks.redisEval },
 }));
 vi.mock('../src/lib/logger.js', () => ({
   logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -115,6 +116,7 @@ function activeFollow() {
     takeProfitPct: null,
     liveAuthorizedAt: AUTH_AT,
     liveAuthorizationVersion: 1,
+    authorizationRevision: 1,
     scopeType: null,
     scopeKey: null,
     scopeSymbols: null,
@@ -138,6 +140,30 @@ describe('copy-engine failure recovery & sub-$10 partial reduce protection', () 
     vi.clearAllMocks();
     mocks.redisSet.mockResolvedValue('OK');
     mocks.redisEval.mockResolvedValue(1);
+    mocks.redisMget.mockImplementation(async (...keys: string[]) =>
+      keys.map((key) => {
+        const match = /^follow:risk:([^:]+):(\d+)$/.exec(key);
+        return match
+          ? JSON.stringify({
+              id: match[1],
+              authorizationRevision: Number(match[2]),
+              config: {
+                sizingMode: 'proportional',
+                fixedOrderUsd: null,
+                maxOpenPositions: 5,
+                syncFreshPositions: false,
+                freshSyncedAt: null,
+                assetScope: 'all',
+                maxEntryDriftPct: 0.015,
+                slCooldownMinutes: 60,
+                maxDailyLossUsd: null,
+                autoPauseOnLeadDrift: true,
+                lastAutoPauseReason: null,
+              },
+            })
+          : null;
+      }),
+    );
     mocks.updateManyFollow.mockResolvedValue({ count: 0 });
     mocks.findFollows.mockResolvedValue([activeFollow()]);
     mocks.findFollow.mockResolvedValue({
@@ -145,6 +171,7 @@ describe('copy-engine failure recovery & sub-$10 partial reduce protection', () 
       state: 'active',
       liveAuthorizedAt: AUTH_AT,
       liveAuthorizationVersion: 1,
+      authorizationRevision: 1,
     });
     mocks.getAccountSummary.mockImplementation(async (addr: string) =>
       addr.toLowerCase() === LEAD_ADDR

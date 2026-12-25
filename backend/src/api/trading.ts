@@ -53,7 +53,7 @@ export async function tradingRoutes(app: FastifyInstance): Promise<void> {
       if (env.EXECUTOR_MODE === 'live') {
         return reply.code(409).send({
           error: 'LiveConfirmationRouteMoved',
-          message: 'Submit live orders through /api/trade-actions/order.',
+          message: 'Submit live orders through /api/trading/order.',
         });
       }
       try {
@@ -106,7 +106,7 @@ export async function tradingRoutes(app: FastifyInstance): Promise<void> {
       if (env.EXECUTOR_MODE === 'live') {
         return reply.code(409).send({
           error: 'LiveConfirmationRouteMoved',
-          message: 'Submit live orders through /api/trade-actions/order.',
+          message: 'Submit live orders through /api/trading/order.',
         });
       }
       try {

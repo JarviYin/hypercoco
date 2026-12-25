@@ -131,6 +131,7 @@ export interface FollowItem {
   stoppedAt: string | null;
   liveAuthorizedAt: string | null;
   liveAuthorizationVersion: number | null;
+  riskConfigAvailable?: boolean;
   copyRiskPauseCode?: string | null;
   scopeType: string | null;
   scopeKey: string | null;

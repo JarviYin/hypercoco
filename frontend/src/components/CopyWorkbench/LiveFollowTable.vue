@@ -336,7 +336,7 @@ async function saveEdit() {
     slCooldownMinutes: Math.min(1440, Math.max(0, Math.round(editSlCooldownMinutes.value ?? DEFAULT_GUARDRAILS.slCooldownMinutes))),
     autoPauseOnLeadDrift: editAutoPauseOnLeadDrift.value,
   }
-  const needsReAuth = target.copyRiskPauseCode === 'AGENT_NOT_REGISTERED' || !isLiveAuthorized(target)
+  const needsReAuth = target.riskConfigAvailable === false || target.copyRiskPauseCode === 'AGENT_NOT_REGISTERED' || !isLiveAuthorized(target)
   await performAction(() => (needsReAuth ? updateFollowAuthorization(target.id, payload) : patchFollow(target.id, payload)), 'followEditSuccess')
   editing.value = null
 }
@@ -486,9 +486,9 @@ function handleMoreCommand(f: FollowItem, cmd: string) {
                 <td class="col-act" @click.stop>
                   <div class="act-group">
                     <button type="button" class="act-btn" @click="openFollowShare(f)">{{ isZh ? '分享' : 'Share' }}</button>
-                    <button v-if="f.copyRiskPauseCode === 'AGENT_NOT_REGISTERED' && f.state !== 'close_requested'" type="button" class="act-btn act-btn--accent" @click="openEdit(f)">{{ isZh ? '重签授权' : 'Re-sign' }}</button>
+                    <button v-if="(f.copyRiskPauseCode === 'AGENT_NOT_REGISTERED' || f.riskConfigAvailable === false) && f.state !== 'close_requested'" type="button" class="act-btn act-btn--accent" @click="openEdit(f)">{{ isZh ? '重新授权风控参数' : 'Re-authorize risk limits' }}</button>
                     <button v-else-if="f.enabled && f.state !== 'close_requested'" type="button" class="act-btn" @click="openEdit(f)">{{ isZh ? '调参' : 'Edit' }}</button>
-                    <button v-if="f.state === 'paused'" type="button" class="act-btn act-btn--accent" @click="onResume(f)">{{ isZh ? '恢复' : 'Resume' }}</button>
+                    <button v-if="f.state === 'paused' && f.riskConfigAvailable !== false" type="button" class="act-btn act-btn--accent" @click="onResume(f)">{{ isZh ? '恢复' : 'Resume' }}</button>
                     <button v-if="!isLiveAuthorized(f) && f.enabled && f.state !== 'close_requested'" type="button" class="act-btn act-btn--danger" @click="onStop(f, false)">{{ isZh ? '停跟' : 'Stop' }}</button>
                     <el-dropdown v-if="isLiveAuthorized(f) && f.state !== 'close_requested'" trigger="click" @command="(cmd: string) => handleMoreCommand(f, cmd)">
                       <button type="button" class="act-more" :aria-label="isZh ? '更多操作' : 'More actions'">···</button>
@@ -519,6 +519,8 @@ function handleMoreCommand(f: FollowItem, cmd: string) {
                   </div>
                 </td>
               </tr>
+
+              <tr v-if="f.riskConfigAvailable === false" class="alert-row"><td colspan="8"><div class="autopause-banner"><div class="ap-main"><span class="ap-pill mono">{{ isZh ? '需重新授权' : 'RE-AUTH REQUIRED' }}</span><span>{{ isZh ? '原风控参数不可用，已禁止新增仓位。请重新选择并确认参数。' : 'This legacy follow lacks confirmed risk limits. Choose new limits before resuming live execution.' }}</span></div><button type="button" class="act-btn act-btn--accent" @click.stop="openEdit(f)">{{ isZh ? '重新授权风控参数' : 'Re-authorize risk limits' }}</button></div></td></tr>
 
               <tr v-if="needsCloseAlert(f)" class="alert-row">
                 <td colspan="8">
@@ -629,6 +631,7 @@ function handleMoreCommand(f: FollowItem, cmd: string) {
 
     <el-dialog :model-value="!!editing" :title="t('followEditTitle')" width="94%" style="max-width: 440px" @update:model-value="(v: boolean) => { if (!v) editing = null }">
       <div class="edit-form">
+        <p v-if="editing?.riskConfigAvailable === false">{{ isZh ? '原配置无法恢复。请逐项核对下方新参数，确认后将恢复真实跟单。' : 'Previous settings are unavailable. Review every new limit before authorizing live copying.' }}</p>
         <div class="ef-row"><label>{{ isZh ? '资产范围' : 'Asset Scope' }}</label><div class="ef-ctrl"><button type="button" class="tf-btn" :class="{ active: editAssetScope === 'all' }" @click="editAssetScope = 'all'">ALL</button><button type="button" class="tf-btn" :class="{ active: editAssetScope === 'hip3_rwa' }" @click="editAssetScope = 'hip3_rwa'">STOCKS & OIL</button></div></div>
         <div class="ef-row"><label>{{ isZh ? '下单模式' : 'Sizing Mode' }}</label><div class="ef-ctrl"><button type="button" class="tf-btn" :class="{ active: editSizingMode === 'fixed_notional' }" @click="editSizingMode = 'fixed_notional'">FIXED $</button><button type="button" class="tf-btn" :class="{ active: editSizingMode === 'proportional' }" @click="editSizingMode = 'proportional'">RATIO %</button></div></div>
         <template v-if="editSizingMode === 'fixed_notional'">
@@ -665,7 +668,7 @@ function handleMoreCommand(f: FollowItem, cmd: string) {
       </div>
       <template #footer>
         <el-button size="small" @click="editing = null">{{ t('cancel') }}</el-button>
-        <el-button size="small" type="primary" :disabled="editSlGuard.exceedsLiquidationBuffer" @click="saveEdit">{{ t('save') }}</el-button>
+        <el-button size="small" type="primary" :disabled="editSlGuard.exceedsLiquidationBuffer" @click="saveEdit">{{ editing?.riskConfigAvailable === false ? (isZh ? '授权并恢复真实跟单' : 'Authorize live copy trading') : t('save') }}</el-button>
       </template>
     </el-dialog>
 

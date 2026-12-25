@@ -148,6 +148,11 @@ describe('assertSiweMessageShape', () => {
     expect(() => run({ scheme: 'http' }, false)).not.toThrow();
   });
 
+  it('requires an HTTPS URI in production even when the optional SIWE scheme is absent', () => {
+    expect(() => run({ uri: 'http://hypercoco.com' })).toThrow(/uri/);
+    expect(() => run({ uri: 'http://hypercoco.com' }, false)).not.toThrow();
+  });
+
   it('rejects bad chain ids and unparsable uris', () => {
     expect(() => run({ chainId: 0 })).toThrow(/chainId/);
     expect(() => run({ chainId: 1.5 })).toThrow(/chainId/);

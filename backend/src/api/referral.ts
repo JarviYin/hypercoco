@@ -5,6 +5,7 @@ import { requireAuth } from '../auth/middleware.js';
 import { getPartnerRebateRate } from '../leads/lead-profiles.js';
 import { prisma } from '../lib/db.js';
 import { getOrCreateReferralCode, resolveReferrerAddress } from '../lib/referral-code.js';
+import { PayoutError, freezePayout, recordPayout } from '../workers/rebate-payout.js';
 
 // ref is either a short referral code (e.g. "7KQ9M") or — for older links — a raw 0x address.
 const bindBodySchema = z.object({
@@ -54,10 +55,11 @@ export async function referralRoutes(app: FastifyInstance): Promise<void> {
     });
     if (!referrer) return { bound: false, reason: 'unknown_referrer' };
 
-    await prisma.user.update({
-      where: { address: self },
+    const bound = await prisma.user.updateMany({
+      where: { address: self, referredBy: null },
       data: { referredBy: ref, referredAt: new Date() },
     });
+    if (!bound.count) return { bound: false, reason: 'already' };
     req.log.info({ referee: self, referrer: ref }, 'referral: bound');
     return { bound: true, referredBy: ref };
   });
@@ -105,41 +107,39 @@ export async function referralRoutes(app: FastifyInstance): Promise<void> {
     };
   });
 
-  /**
-   * POST /api/admin/referral/:referrerAddress/pay  { txHash }
-   * Founder paid a referrer their accrued rebate on-chain (Arbitrum USDC),
-   * manually, then stamps the tx here. Marks ALL of that referrer's currently
-   * unpaid rebate rows paid (paidAt + paidTxHash). Idempotent: once stamped
-   * there are no unpaid rows, so a re-call returns 409 — no double payout
-   * record. Mirrors the competition /pay money gate.
-   */
-  app.post(
-    '/api/admin/referral/:referrerAddress/pay',
-    { preHandler: [requireAdmin] },
-    async (req, reply) => {
-      const referrer = (req.params as { referrerAddress: string }).referrerAddress.toLowerCase();
-      const parsed = z.object({ txHash: z.string().min(4).max(120) }).safeParse(req.body ?? {});
-      if (!parsed.success) {
-        return reply.code(400).send({ error: 'BadRequest', details: parsed.error.flatten() });
-      }
-      const due = await prisma.rebate.aggregate({
-        where: { referrerAddress: referrer, paidAt: null },
-        _sum: { rebateUsd: true },
-        _count: true,
-      });
-      if (!due._count) {
-        return reply.code(409).send({ error: 'NothingDue', message: 'no unpaid rebates' });
-      }
-      const res = await prisma.rebate.updateMany({
-        where: { referrerAddress: referrer, paidAt: null },
-        data: { paidAt: new Date(), paidTxHash: parsed.data.txHash },
-      });
-      return {
-        ok: true,
-        referrer,
-        rowsPaid: res.count,
-        amountUsd: Number(due._sum.rebateUsd ?? 0),
-      };
-    },
-  );
+  // No signing or money movement. The administrator gets a fixed manifest
+  // before paying, and submits a finalized receipt for just that manifest.
+  for (const stage of ['batch', 'pay'] as const) {
+    app.post(
+      `/api/admin/referral/:referrerAddress/${stage}`,
+      { preHandler: [requireAdmin] },
+      async (req, reply) => {
+        const params = z
+          .object({ referrerAddress: z.string().regex(/^0x[\da-fA-F]{40}$/) })
+          .safeParse(req.params);
+        if (!params.success) return reply.code(400).send({ error: 'BadRequest' });
+        const address = params.data.referrerAddress.toLowerCase();
+        try {
+          if (stage === 'batch') return await freezePayout(address);
+          const body = z
+            .object({
+              batchId: z.string().uuid(),
+              txHash: z.string().regex(/^0x[\da-fA-F]{64}$/),
+            })
+            .strict()
+            .safeParse(req.body);
+          if (!body.success) return reply.code(400).send({ error: 'BadRequest' });
+          return await recordPayout(
+            address,
+            body.data.batchId,
+            body.data.txHash.toLowerCase() as `0x${string}`,
+          );
+        } catch (err) {
+          if (err instanceof PayoutError) return reply.code(409).send({ error: err.message });
+          req.log.warn({ stage }, 'rebate payout verification unavailable');
+          return reply.code(503).send({ error: 'PayoutVerificationUnavailable' });
+        }
+      },
+    );
+  }
 }

@@ -1,13 +1,14 @@
 import useClient from "./useClient";
-import useWallet from "./useWallet";
 import { STOCK_DEX } from "./usePerpList";
+import useTradingReadiness from './useTradingReadiness';
+import { confirmWalletTransfer } from '@/utils/wallet-confirm';
 
 /** Hyperliquid mainnet USDC (spotMeta tokens[0]); sendAsset wants "NAME:tokenId". */
 const USDC_TOKEN = "USDC:0x6d1e7cde53ba9467b783cb7c530ce054";
 
 export const useWithdraw = () => {
     const { infoClient, getExchangeClientForExternalWallet } = useClient()
-    const { walletAddress } = useWallet()
+    const { assertWalletActionsReady } = useTradingReadiness()
 
     /**
      * Withdraw `amount` USDC to the user's own address (Arbitrum).
@@ -24,7 +25,11 @@ export const useWithdraw = () => {
      * so the follow-up withdraw3 sees the topped-up perp balance.
      */
     const withdraw = async (amount: number) => {
-        const user = walletAddress.value as `0x${string}`
+        const readiness = await assertWalletActionsReady()
+        const user = readiness.address as `0x${string}`
+        if (!Number.isFinite(amount) || amount <= 0 || Number(amount.toFixed(6)) !== amount) {
+            throw new Error('Enter a positive USDC amount with at most six decimals')
+        }
         const exchangeClient = await getExchangeClientForExternalWallet(user)
         // Fresh perp read — the 8s-polled summary is too stale for a money action.
         const perp = await infoClient.clearinghouseState({ user })
@@ -36,7 +41,7 @@ export const useWithdraw = () => {
             // the order-form bridge parked everything in xyz, spot is ~0 and an
             // unconditional oversized transfer would throw here, making the
             // reclaim unreachable (= withdraw still locked).
-            try {
+            {
                 const spot = await infoClient.spotClearinghouseState({ user })
                 const usdc = spot.balances.find((b) => b.coin === "USDC")
                 const spotFree = usdc
@@ -44,13 +49,12 @@ export const useWithdraw = () => {
                     : 0
                 const fromSpot = Math.min(spotFree, shortfall)
                 if (fromSpot > 0.01) {
+                    const confirmed = await confirmWalletTransfer({ amount: fromSpot, source: 'Hyperliquid Spot', destination: 'Hyperliquid Perps' })
                     await exchangeClient.usdClassTransfer({
-                        amount: fromSpot.toFixed(6),
+                        amount: confirmed,
                         toPerp: true,
                     })
                 }
-            } catch {
-                /* spot leg is best-effort — the stock reclaim below still runs */
             }
             // If spot couldn't actually cover it, pull the rest back from the
             // stock account so stock-parked money is never withdraw-locked.
@@ -60,20 +64,23 @@ export const useWithdraw = () => {
                 const stock = await infoClient.clearinghouseState({ user, dex: STOCK_DEX })
                 const stockFree = Number(stock.withdrawable || 0)
                 if (stockFree > 0) {
+                    const reclaim = Math.min(stockFree, shortfall)
+                    const confirmed = await confirmWalletTransfer({ amount: reclaim, source: 'Hyperliquid xyz', destination: 'Hyperliquid Perps' })
                     await exchangeClient.sendAsset({
                         destination: user,
                         sourceDex: STOCK_DEX,
                         destinationDex: "",
                         token: USDC_TOKEN,
-                        amount: Math.min(stockFree, shortfall).toFixed(6),
+                        amount: confirmed,
                         fromSubAccount: "",
                     })
                 }
             }
         }
+        const confirmed = await confirmWalletTransfer({ amount, source: 'Hyperliquid Perps', destination: user })
         return await exchangeClient.withdraw3({
             destination: user,
-            amount: amount.toString(),
+            amount: confirmed,
         })
     }
     return { withdraw }

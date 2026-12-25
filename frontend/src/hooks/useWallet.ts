@@ -23,15 +23,26 @@ const useWallet = () => {
   const shortAddress = computed(() => walletAddress.value ? `${walletAddress.value.slice(0, 6)}...${walletAddress.value.slice(-4)}` : '')
 
   let liveBound: { removeListener?: (e: string, h: (...a: any[]) => void) => void } | null = null
-  const onLiveAccounts = (accs: string[]) => { walletAddress.value = accs?.[0] ?? '' }
+  const onLiveAccounts = (accs: string[]) => {
+    walletAddress.value = accs?.[0] ?? ''
+    // `useAuth` owns the JWT-to-wallet binding. The direct connectWallet path
+    // binds here, rather than through use6963, so it must publish the same
+    // event or a switched wallet can display account B while the API trades A.
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('hc:accounts-changed', { detail: { accounts: accs ?? [] } }))
+    }
+  }
+  const onDisconnect = () => onLiveAccounts([])
   const onLiveChain = (cid: string) => { chainId.value = parseInt(cid, 16).toString(); networkName.value = NETWORK_MAP[chainId.value] || 'Unknown Network' }
   function bindLiveEvents(p: any) {
     if (liveBound === p) return
     liveBound?.removeListener?.('accountsChanged', onLiveAccounts)
     liveBound?.removeListener?.('chainChanged', onLiveChain)
+    liveBound?.removeListener?.('disconnect', onDisconnect)
     liveBound = p
     p?.on?.('accountsChanged', onLiveAccounts)
     p?.on?.('chainChanged', onLiveChain)
+    p?.on?.('disconnect', onDisconnect)
   }
 
   const connectWallet = async (walletId = '') => {
@@ -43,7 +54,7 @@ const useWallet = () => {
       isConnecting.value = true
       const accounts = await provider.request({ method: 'eth_requestAccounts' })
       if (accounts?.length) {
-        walletAddress.value = accounts[0]
+        onLiveAccounts(accounts)
         bindLiveEvents(provider)
         selectedWalletId.value = walletId
         return true
@@ -61,7 +72,7 @@ const useWallet = () => {
 
   const disconnectWallet = () => {
     bindLiveEvents(null)
-    walletAddress.value = ''
+    onLiveAccounts([])
     balance.value = '0.0'
     chainId.value = ''
     networkName.value = ''
@@ -117,9 +128,26 @@ const useWallet = () => {
     return Number(chainId.value) === 42161
   }
 
+  /** Re-read the selected provider immediately before a value-moving signature. */
+  const verifyActiveWallet = async (): Promise<string> => {
+    const provider = useProvider().getProvider()
+    const [accounts, currentChain] = await Promise.all([
+      provider.request({ method: 'eth_accounts' }) as Promise<string[]>,
+      provider.request({ method: 'eth_chainId' }) as Promise<string>,
+    ])
+    const live = accounts?.[0]?.toLowerCase()
+    if (!live || live !== walletAddress.value?.toLowerCase()) {
+      throw new Error('钱包账户已切换，请重新登录后再操作。')
+    }
+    if (parseInt(currentChain, 16) !== 42161) {
+      throw new Error('请切换到 Arbitrum One 后再操作。')
+    }
+    return live
+  }
+
   const checkProvider = async () => { try { return !!useProvider().getProvider() } catch { return false } }
 
-  return { walletAddress, balance, chainId, networkName, isConnected, isConnecting, shortAddress, connectWallet, disconnectWallet, copyAddress, getNetworkInfo, switchToArbitrum, checkIsArbitrum, checkProvider }
+  return { walletAddress, balance, chainId, networkName, isConnected, isConnecting, shortAddress, connectWallet, disconnectWallet, copyAddress, getNetworkInfo, switchToArbitrum, checkIsArbitrum, verifyActiveWallet, checkProvider }
 }
 
 export default createGlobalState(useWallet)

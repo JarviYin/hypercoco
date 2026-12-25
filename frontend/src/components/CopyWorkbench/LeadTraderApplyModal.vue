@@ -125,7 +125,7 @@ async function copyShareLink() {
 
     <div class="la-body">
       <div class="la-value-box">
-        <div class="la-val-item"><span class="mono is-accent">{{ activeRebatePct }}%</span><span>{{ isZh ? '群内成员交易 4bps 手续费返佣（USDC 结算）' : 'Rebate on 4bps group trading fees (settled in USDC)' }}</span></div>
+        <div class="la-val-item"><span class="mono is-accent">{{ activeRebatePct }}%</span><span>{{ isZh ? '群内成员交易手续费返佣（USDC 结算）' : 'Rebate on group trading fees (settled in USDC)' }}</span></div>
         <div class="la-val-item"><span class="mono is-up">BOT</span><span>{{ isZh ? '通过后拉 @hypercocobot 进群，群内 /long /short 开单' : 'Add @hypercocobot to your group for native /long /short trading' }}</span></div>
         <div class="la-val-item"><span class="mono is-ink">0%</span><span>{{ isZh ? '平台不抽走用户盈利，非托管直连 Hyperliquid' : 'Zero profit-share taken; 100% non-custodial Hyperliquid' }}</span></div>
       </div>

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
@@ -5,12 +6,13 @@ export default defineConfig({
     environment: 'node',
     include: ['tests/**/*.test.ts'],
     env: {
-      DATABASE_URL:
-        process.env.DATABASE_URL ??
-        'postgresql://hypercoco:hypercoco_dev_password@localhost:5432/hypercoco',
-      REDIS_URL: process.env.REDIS_URL ?? 'redis://localhost:6379',
-      JWT_SECRET:
-        process.env.JWT_SECRET ?? 'vitest-default-jwt-secret-min-32-characters-long',
+      DATABASE_URL: 'postgresql://test:test@127.0.0.1:1/hypercoco_test',
+      REDIS_URL: 'redis://127.0.0.1:1',
+      JWT_SECRET: randomBytes(32).toString('hex'),
+      AGENT_KEY_ENC_SECRET: randomBytes(32).toString('hex'),
+      EXECUTOR_MODE: 'simulated',
+      COPY_ENGINE_MODE: 'shadow',
+      ENABLE_SCHEDULER: 'false',
     },
     coverage: {
       reporter: ['text', 'html'],

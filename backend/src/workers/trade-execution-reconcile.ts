@@ -54,7 +54,7 @@ export interface ReconciliationCandidate {
 }
 
 export interface ReconciliationInspection {
-  status: 'accepted' | 'filled' | 'failed' | 'needs_reconciliation';
+  status: 'accepted' | 'filled' | 'failed' | 'needs_reconciliation' | 'manual_review_required';
   acceptedAt: Date | null;
   filledAt: Date | null;
   failedAt: Date | null;
@@ -106,6 +106,7 @@ function executionEnvelope(request: Prisma.JsonValue): {
   plan: Record<string, unknown>;
   kind: 'agent_plan' | 'manual_order' | 'copy_trade';
   manualOrderCount: number;
+  manualOrderCloids: Array<string | null>;
 } {
   const root = objectValue(request) ?? {};
   const network = root.network === 'mainnet' || root.network === 'testnet' ? root.network : null;
@@ -122,6 +123,12 @@ function executionEnvelope(request: Prisma.JsonValue): {
           ? 'copy_trade'
           : 'agent_plan',
     manualOrderCount: manualOrders.length,
+    manualOrderCloids: manualOrders.map((order) => {
+      const cloid = objectValue(order)?.c;
+      return typeof cloid === 'string' && /^0x[a-fA-F0-9]{32}$/.test(cloid)
+        ? cloid.toLowerCase()
+        : null;
+    }),
   };
 }
 
@@ -185,6 +192,28 @@ function reconciledFilledSize(response: Prisma.InputJsonValue): number | undefin
   const fills = objectValue(opening?.fills);
   const size = fills?.totalSize;
   return typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : undefined;
+}
+
+function unresolvedStopLossExposure(response: Prisma.JsonValue | null): {
+  filledSize: number;
+  closedSize: number;
+} | null {
+  const root = objectValue(response);
+  if (root?.error !== 'STOPLOSS_FAILED') return null;
+  const exposure = objectValue(root.exposure);
+  const filledSize = exposure?.filledSize;
+  const closedSize = exposure?.closedSize;
+  if (
+    typeof filledSize !== 'number' ||
+    !Number.isFinite(filledSize) ||
+    filledSize <= 0 ||
+    typeof closedSize !== 'number' ||
+    !Number.isFinite(closedSize) ||
+    closedSize < 0
+  ) {
+    return null;
+  }
+  return closedSize + 1e-12 < filledSize ? { filledSize, closedSize } : null;
 }
 
 async function lookupOrder(
@@ -305,6 +334,29 @@ export async function inspectTradeExecution(
     fills: fillSummary(matchingFills),
   };
 
+  // A failed protective stop with a partially filled emergency IOC has an
+  // explicitly measured residual. Never turn it into a successful copy merely
+  // because the original opening order is visible again. The account may have
+  // separate manual exposure in the same coin, so this worker cannot safely
+  // infer that the residual later became flat from aggregate positions.
+  const unresolvedExposure =
+    envelope.kind === 'copy_trade' ? unresolvedStopLossExposure(execution.response) : null;
+  if (unresolvedExposure) {
+    return {
+      status: 'needs_reconciliation',
+      acceptedAt: new Date(statusTimestamp),
+      filledAt: null,
+      failedAt: null,
+      response: mergeResponse(execution.response, {
+        ...base,
+        result: 'COPY_STOPLOSS_EMERGENCY_CLOSE_PARTIAL',
+        opening: openingSummary,
+        exposure: unresolvedExposure,
+      }),
+      alert: `URGENT: TradeExecution ${execution.id} has ${unresolvedExposure.filledSize - unresolvedExposure.closedSize} copied units remaining after a failed stop-loss and partial emergency close. No retry was sent.`,
+    };
+  }
+
   if (!openingFilled) {
     if (orderStatus === 'open' || orderStatus === 'triggered') {
       return {
@@ -348,28 +400,88 @@ export async function inspectTradeExecution(
     };
   }
 
-  // Manual orders deliberately do not require a platform-mandated stop. Their
-  // full synchronous exchange response was checked before status=accepted; for
-  // an uncertain multi-order transport failure, keep human review because only
-  // the first cloid is reconciled by this worker.
+  // Manual orders do not require a platform-mandated stop.
   const planIntent = envelope.plan.intent;
   if (
     envelope.kind === 'manual_order' ||
     (envelope.kind === 'copy_trade' && planIntent === 'close')
   ) {
-    if (execution.status === 'manual_review_required' && envelope.manualOrderCount > 1) {
+    if (envelope.manualOrderCount > 1) {
+      // A preceding lookup can mark the opening as accepted while the
+      // children's status is still unknown. Verify each child on every pass.
+      const remainingCloids = envelope.manualOrderCloids.slice(1);
+      if (remainingCloids.some((cloid) => cloid == null)) {
+        return {
+          status: 'manual_review_required',
+          acceptedAt: new Date(statusTimestamp),
+          filledAt: null,
+          failedAt: null,
+          response: mergeResponse(execution.response, {
+            ...base,
+            result: 'MANUAL_BATCH_CHILD_IDENTITY_MISSING',
+            opening: openingSummary,
+            manualOrderCount: envelope.manualOrderCount,
+          }),
+          alert: `TradeExecution ${execution.id} is an uncertain manual batch and a child order has no deterministic identity. No retry was sent.`,
+        };
+      }
+      const children = await Promise.all(
+        remainingCloids.map(async (cloid) => {
+          const lookup = await lookupOrder(client, user, cloid, null);
+          return {
+            cloid,
+            oid: lookup.status === 'order' ? (lookup.order?.order.oid ?? null) : null,
+            status: lookup.status === 'order' ? (lookup.order?.status ?? 'unknown') : 'unknownOid',
+            statusTimestamp:
+              lookup.status === 'order' ? (lookup.order?.statusTimestamp ?? null) : null,
+          };
+        }),
+      );
+      const unverified = children.filter(
+        (child) =>
+          !['open', 'triggered', 'filled'].includes(child.status) &&
+          !EXCHANGE_TERMINAL_FAILURES.has(child.status),
+      );
+      const terminalFailures = children.filter((child) =>
+        EXCHANGE_TERMINAL_FAILURES.has(child.status),
+      );
+      if (unverified.length > 0 || terminalFailures.length > 0) {
+        const problemChildren = [...unverified, ...terminalFailures];
+        return {
+          status: 'manual_review_required',
+          acceptedAt: new Date(statusTimestamp),
+          filledAt: null,
+          failedAt: null,
+          response: mergeResponse(execution.response, {
+            ...base,
+            result:
+              terminalFailures.length > 0
+                ? 'MANUAL_BATCH_CHILD_TERMINAL_FAILURE_REVIEW_REQUIRED'
+                : 'MANUAL_BATCH_CHILD_UNVERIFIED_REVIEW_REQUIRED',
+            opening: openingSummary,
+            children,
+            manualOrderCount: envelope.manualOrderCount,
+          }),
+          alert: `TradeExecution ${execution.id} is an uncertain manual batch: the first order filled, but ${problemChildren.length} child order(s) remain unverified or failed. No retry was sent.`,
+        };
+      }
       return {
-        status: 'needs_reconciliation',
+        status: 'filled',
         acceptedAt: new Date(statusTimestamp),
-        filledAt: null,
+        filledAt: new Date(
+          matchingFills.length
+            ? Math.max(...matchingFills.map((fill) => fill.time))
+            : statusTimestamp,
+        ),
         failedAt: null,
         response: mergeResponse(execution.response, {
           ...base,
-          result: 'MANUAL_BATCH_FIRST_ORDER_FILLED_REVIEW_REMAINDER',
+          result: 'MANUAL_BATCH_ALL_CHILD_ORDERS_VERIFIED',
           opening: openingSummary,
+          children,
           manualOrderCount: envelope.manualOrderCount,
         }),
-        alert: `TradeExecution ${execution.id} is an uncertain manual batch: the first order filled, but the remaining ${envelope.manualOrderCount - 1} order(s) require review. No retry was sent.`,
+        alert: null,
       };
     }
     const fillTime = matchingFills.length

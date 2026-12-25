@@ -1,99 +1,78 @@
-# HyperCoco — Open-Source Hyperliquid Builder Code Terminal & Copy-Trading Stack
+# HyperCoco
 
-HyperCoco is a lean, non-custodial, self-hostable **Hyperliquid Builder Code** full-stack platform for perpetual trading (Crypto + HIP-3 equities & commodities) and capital-protected Smart Money copy trading.
+A self-hosted Hyperliquid trading terminal with configurable copy-trading risk controls. The Vue 3 client covers core perpetuals and HIP-3 markets. The Fastify backend manages authorization, execution, order reconciliation and referral accounting.
 
-Built with **TypeScript (Node.js 24)** across a single monorepo:
-- [`backend/`](./backend) — Fastify + Prisma + Redis API, Hyperliquid Builder Code (`approveBuilderFee` / `{ b, f }`) routing, non-custodial Agent Wallet (`approveAgent`), Smart Money leaderboard & KOL tracker, capital-protected copy-trading engine + WebSocket mirror, and partner fee-share review.
-- [`frontend/`](./frontend) — Vue 3 + Vite pro trading terminal, live orderbook & chart, positions / open orders / TP-SL controls, direct Arbitrum USDC → Hyperliquid Bridge2 deposit, Smart Money Copy Workbench, and partner fee-share admin panel.
+> **Experimental software.** Start in simulation with an empty local database. Trading can cause losses even when stops and limits are configured. The operator can use authorized Agent keys to place trades. See [security and reporting](./SECURITY.md) before connecting a wallet.
+
+[Backend](./backend) · [Frontend](./frontend) · [Contributing](./CONTRIBUTING.md) · [Operator guide](./backend/OPERATIONS.md)
+
+## What runs where
+
+| Environment | Browser | Backend |
+| --- | --- | --- |
+| Default demo | Markets and account views. SIWE login may request a message signature. Wallet transfers and trading approvals are disabled. | Simulated execution, shadow copy mode, scheduled jobs off |
+| Testnet | The web client uses mainnet market infrastructure. Keep the wallet UI disabled. | Use a separate instance, matching testnet endpoints and isolated stores for backend tests |
+| Mainnet live | The wallet owner approves the agent and fee cap. Each transfer requires a separate confirmation. | Openings require a funded account, permissions, a ready operator and a healthy reconciliation worker. Copying also requires explicit follow authorization. |
+
+A pause blocks new copy exposure after the server sees the change. It cannot revoke orders already submitted to the exchange. Verified reductions can still run. A stop can fail or fill partly. Review unresolved positions directly on Hyperliquid before retrying.
 
 ## Architecture
 
-```text
-hypercoco/
-├── README.md                 # Project overview & quick start
-├── LICENSE                   # MIT
-├── docker-compose.yml        # Local PostgreSQL 16 + Redis 7
-├── .github/workflows/ci.yml  # Monorepo CI (backend + frontend jobs)
-├── backend/                  # Fastify API, Prisma schema, Hyperliquid SDK & Copy Engine
-└── frontend/                 # Vue 3 + Vite Trading Terminal & Copy Workbench
+```mermaid
+flowchart LR
+    Browser[Vue terminal] -->|SIWE and reviewed orders| API[Fastify API]
+    Browser -->|Explicit wallet approvals and transfers| Wallet[User wallet]
+    API --> DB[(PostgreSQL)]
+    API --> Cache[(Redis)]
+    Worker[Copy and reconciliation workers] --> DB
+    Worker --> Cache
+    API --> Exchange[Hyperliquid]
+    Worker --> Exchange
+    Wallet --> Exchange
 ```
 
-## Key Features
+## Local quick start
 
-- **Hyperliquid Builder Code Native**:
-  - Configurable `HYPERCOCO_BUILDER_ADDRESS` and `HYPERCOCO_BUILDER_FEE_BPS` (default `4` bps = `0.04%`, max `10` bps).
-  - Two-step non-custodial onboarding: SIWE wallet authentication (`EIP-1193` / `EIP-6963`) → `approveAgent` (trading-only key, protocol-forbidden withdrawals) → `approveBuilderFee`.
-  - Optional partner fee-share application & admin review workflow (`/admin`) with configurable rebate share.
-- **Pro Trading Terminal**:
-  - Core crypto perpetuals and HIP-3 (`xyz:*`) tokenized equities & commodities.
-  - Real-time WebSocket orderbook, candlesticks, positions, open orders, fills, leverage controls, and reduce-only TP/SL triggers.
-  - Direct non-custodial Arbitrum USDC deposit via Hyperliquid Bridge2.
-- **Capital-Protected Copy Trading Engine**:
-  - Real-time Hyperliquid WebSocket mirror with REST reconciliation and per-lead concurrency locks.
-  - Hard liquidation guardrail (`stopLossPct * maxLeverage <= 0.70`), adverse entry-drift protection, post-stop-loss cooldowns, daily realized loss circuit breaker, and orphan TP/SL auto-cleanup.
-- **Safety-First Self-Hosting Defaults**:
-  - `EXECUTOR_MODE=simulated`, `COPY_ENGINE_MODE=shadow`, `ENABLE_SCHEDULER=false`, and empty `HYPERCOCO_BUILDER_ADDRESS=` by default.
-  - Zero hardcoded operator wallets, API keys, or proprietary billing/ops services.
-
-## Prerequisites
-
-- **Node.js >= 24**
-- **Docker** (for local PostgreSQL 16 + Redis 7 via `docker-compose.yml`), or your own Postgres 16 + Redis 7 instances
-
-## Quick Start (5 Minutes)
-
-### 1. Start PostgreSQL & Redis
+Use Node.js 24 and Docker Compose. Start each section from the repository root. The local database and cache listen on loopback. Keep the supplied database credentials confined to an isolated development machine.
 
 ```bash
 docker compose up -d
 ```
 
-### 2. Run the Backend (`http://localhost:3000`)
+### Backend
+
+On a fresh checkout the initializer writes two independent secrets once. It refuses to overwrite an existing file. Check that `DATABASE_URL` points at the new local database before applying migrations.
 
 ```bash
 cd backend
-cp .env.example .env
-# Optional for mainnet Builder Code fees:
-# set HYPERCOCO_BUILDER_ADDRESS to your Hyperliquid wallet (Standard mode, >=100 USDC perps equity)
+node scripts/init-local-env.mjs
 npm ci
 npm run db:generate
-npx prisma migrate deploy
+npm run db:migrate:deploy
 npm run dev
 ```
 
-### 3. Run the Frontend (`http://localhost:3006`)
+Check [deployment readiness](http://localhost:3000/health/deploy). It should report both the migrated database and Redis as available.
+
+### Frontend
+
+In a second terminal, start from the repository root.
 
 ```bash
 cd frontend
 cp .env.local.example .env.local
-# Default VITE_API_BASE_URL=http://localhost:3000 matches backend/.env.example
 npm ci
 npm run dev
 ```
 
-Open `http://localhost:3006` in your browser and connect any EIP-1193 wallet (MetaMask, Rabby, OKX, etc.).
+Open [the local terminal](http://localhost:3006). Exploring public markets does not require an Agent key. The demo still depends on public market data.
 
-## Verification
+## Self-hosting
 
-```bash
-# Backend
-cd backend && npm run typecheck && npm run lint && npm test && npm run build
+Deploy the services separately using `backend/` and `frontend/` as their respective roots. Configure the API origin, SIWE origin, secrets, stores and build-time frontend URLs using the [deployment checklist](./backend/OPERATIONS.md). Keep the execution switches off until the checks pass.
 
-# Frontend
-cd frontend && npm test && npm run typecheck && VITE_API_BASE_URL=http://localhost:3000 npm run build
-```
-
-## Deploying Separately
-
-Keeping `backend/` and `frontend/` in one monorepo does not couple deployment:
-- **Backend** (Railway / Fly.io / Docker): set Root Directory to `backend`, build `npm ci && npm run db:generate && npm run build`, start `npm start`.
-- **Frontend** (Vercel / Cloudflare Pages / S3 + CloudFront): set Root Directory to `frontend`, build `npm ci && npm run build`, output directory `dist`, and configure `VITE_API_BASE_URL` + `VITE_PUBLIC_SITE_URL`.
-
-## Security Model
-
-- **Non-Custodial**: Users retain full custody of their main Hyperliquid wallet; the encrypted trading Agent Wallet (`AGENT_KEY_ENC_SECRET`, AES-256-GCM) can only sign trade actions and cannot withdraw funds.
-- **Zero Hardcoded Secrets**: Never commit `.env` or `.env.local`. All admin wallets (`ADMIN_ADDRESSES`) and builder parameters are environment-driven.
+Existing deployments need to review their keys and reauthorize follows whose risk settings have no matching revision. Fee settings are operator-specific. The default fee cap is 4 bps (0.04%). The actual order fee can be lower for referred users.
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+[MIT](./LICENSE)

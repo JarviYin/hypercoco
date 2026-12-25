@@ -28,7 +28,7 @@ const mocks = vi.hoisted(() => ({
   notifyCopyTradeSuccess: vi.fn(),
   notifyCopyTradeFailed: vi.fn(),
   alertAdmins: vi.fn(async () => {}),
-  readFollowV21Configs: vi.fn(),
+  readExecutionConfigs: vi.fn(),
   markFollowFreshSynced: vi.fn(),
   env: {
     COPY_ENGINE_MODE: 'live' as 'live' | 'shadow',
@@ -117,7 +117,7 @@ vi.mock('../src/follows/follow-config.js', () => ({
     autoPauseOnLeadDrift: true,
     lastAutoPauseReason: null,
   },
-  readFollowV21Configs: mocks.readFollowV21Configs,
+  readExecutionConfigs: mocks.readExecutionConfigs,
   markFollowFreshSynced: mocks.markFollowFreshSynced,
   writeFollowV21Config: vi.fn(async (_id: string, p: Record<string, unknown>) => p),
 }));
@@ -142,6 +142,7 @@ function makeFollow(id = 'follow-1') {
     takeProfitPct: null,
     liveAuthorizedAt: AUTH_AT,
     liveAuthorizationVersion: 1,
+    authorizationRevision: 1,
     scopeType: null,
     scopeKey: null,
     scopeSymbols: null,
@@ -159,12 +160,13 @@ describe('P1 copy-engine risk guards & ws-mirror liveness watchdog', () => {
     mocks.updateManyFollow.mockResolvedValue({ count: 0 });
     mocks.findCopyTrades.mockResolvedValue([]);
     mocks.findCopyTrade.mockResolvedValue(null);
-    mocks.readFollowV21Configs.mockResolvedValue(new Map());
+    mocks.readExecutionConfigs.mockResolvedValue(new Map());
     mocks.findFollow.mockResolvedValue({
       enabled: true,
       state: 'active',
       liveAuthorizedAt: AUTH_AT,
       liveAuthorizationVersion: 1,
+      authorizationRevision: 1,
     });
   });
 
@@ -177,7 +179,7 @@ describe('P1 copy-engine risk guards & ws-mirror liveness watchdog', () => {
   it('forwards followConfig on flip so hip3_rwa scope blocks non-xyz flip-open legs', async () => {
     const follow = makeFollow('follow-rwa');
     mocks.findFollows.mockResolvedValue([follow]);
-    mocks.readFollowV21Configs.mockResolvedValue(
+    mocks.readExecutionConfigs.mockResolvedValue(
       new Map([
         [
           follow.id,
@@ -235,10 +237,66 @@ describe('P1 copy-engine risk guards & ws-mirror liveness watchdog', () => {
     expect(mocks.planTrade).not.toHaveBeenCalled();
   });
 
+  it('processes the close leg of a flip even when account-equity reads fail', async () => {
+    const follow = makeFollow('follow-flip-exit');
+    mocks.findFollows.mockResolvedValue([follow]);
+    mocks.readExecutionConfigs.mockResolvedValue(
+      new Map([
+        [
+          follow.id,
+          {
+            sizingMode: 'proportional',
+            fixedOrderUsd: null,
+            maxOpenPositions: 5,
+            syncFreshPositions: false,
+            freshSyncedAt: null,
+            assetScope: 'all',
+            maxEntryDriftPct: 0.015,
+            slCooldownMinutes: 60,
+            maxDailyLossUsd: null,
+            autoPauseOnLeadDrift: true,
+            lastAutoPauseReason: null,
+          },
+        ],
+      ]),
+    );
+    const prevSnap = createLeadSnapshot(
+      { BTC: { coin: 'BTC', side: 'long', size: 1, notionalUsd: 90_000, leverage: 5 } },
+      Date.now() - 60_000,
+    );
+    mocks.redisGet.mockResolvedValue(JSON.stringify(prevSnap));
+    mocks.getPositions.mockImplementation(async (addr: string) =>
+      addr.toLowerCase() === LEAD_ADDR
+        ? [
+            {
+              coin: 'BTC',
+              side: 'short',
+              size: '-1',
+              entryPx: '90000',
+              positionValue: '90000',
+              leverage: { type: 'cross', value: 5 },
+            },
+          ]
+        : [],
+    );
+    mocks.getAccountSummary.mockRejectedValue(new Error('summary unavailable'));
+
+    await runCopyEngine();
+
+    expect(mocks.recordSkippedCopyTrade).toHaveBeenCalledWith(
+      expect.objectContaining({
+        followId: follow.id,
+        eventKey: expect.stringContaining(':flip-close'),
+        triggerType: 'close',
+      }),
+    );
+    expect(mocks.planTrade).not.toHaveBeenCalled();
+  });
+
   it('does NOT mark fresh-sync completed when follower getAccountSummary fails transiently', async () => {
     const follow = makeFollow('follow-fresh');
     mocks.findFollows.mockResolvedValue([follow]);
-    mocks.readFollowV21Configs.mockResolvedValue(
+    mocks.readExecutionConfigs.mockResolvedValue(
       new Map([
         [
           follow.id,

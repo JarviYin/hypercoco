@@ -12,6 +12,7 @@ import { attachPlanCloids, planCloid } from '../live-agent/request-hash.js';
 import { markBuilderApproved } from '../onboarding/builder.js';
 import { ExecutorError } from './confirm-gate.js';
 import { exchangeFor } from './exchange.js';
+import { feePolicy } from './fees.js';
 import {
   fetchCoinReduceOnlyTriggerOids,
   isPositionFlatOnChain,
@@ -55,14 +56,19 @@ export interface ExecutionResult {
  * The ConfirmGate has already deleted the plan from Redis before we
  * arrive here, so this function is the single point of "yes go".
  */
-export async function executePlan(plan: TradePlan): Promise<ExecutionResult> {
+interface OpeningHooks {
+  stillAuthorized: () => Promise<boolean>;
+  persistFill: (size: number, oid?: number) => Promise<void>;
+}
+
+export async function executePlan(plan: TradePlan, hooks?: OpeningHooks): Promise<ExecutionResult> {
   if (env.EXECUTOR_MODE !== 'live') {
     return executeMock(plan);
   }
   // Make every live entry point (HTTP, Telegram, AI tools) use an exchange-level
   // deterministic identity. This does not retry an order; it makes an accidental
   // replay queryable/rejectable by cloid instead of creating a fresh identity.
-  return executeLive(attachPlanCloids(plan));
+  return executeLive(attachPlanCloids(plan), hooks);
 }
 
 function executeMock(plan: TradePlan): ExecutionResult {
@@ -90,7 +96,15 @@ function executeMock(plan: TradePlan): ExecutionResult {
   };
 }
 
-async function executeLive(plan: TradePlan): Promise<ExecutionResult> {
+async function executeLive(plan: TradePlan, hooks?: OpeningHooks): Promise<ExecutionResult> {
+  const requireCurrentConsent = async () => {
+    if (hooks && !(await hooks.stillAuthorized())) {
+      throw new ExecutorError(
+        'LIVE_READINESS_REQUIRED',
+        'Follow paused or authorization changed. No opening order was sent.',
+      );
+    }
+  };
   // Central fail-closed guard for every real opening-order entry point. The MVP
   // route already checks this before its durable claim, but legacy Telegram/AI
   // callers also converge here and cannot bypass the per-user gate or operator
@@ -116,6 +130,7 @@ async function executeLive(plan: TradePlan): Promise<ExecutionResult> {
       agentAddress: true,
       builderApproved: true,
       builderMaxFeeBps: true,
+      referredBy: true,
       agentKmsKeyId: true,
     },
   });
@@ -134,14 +149,14 @@ async function executeLive(plan: TradePlan): Promise<ExecutionResult> {
   const dbBuilderSufficient =
     user.builderApproved &&
     (user.builderMaxFeeBps == null || user.builderMaxFeeBps >= env.HYPERCOCO_BUILDER_FEE_BPS);
-  if (!dbBuilderSufficient && plan.intent !== 'close') {
+  if (feePolicy(user.referredBy) && !dbBuilderSufficient && plan.intent !== 'close') {
     // The DB flag is only written by the onboarding confirm path, so it can be
     // STALE (false, or an older lower-bps approval like 1bps when current fee
     // is 4bps). Verify against on-chain maxBuilderFee >= requiredTenthsBps.
     const requiredTenthsBps = Math.max(1, env.HYPERCOCO_BUILDER_FEE_BPS * 10);
     const onChainTenthsBps = await maxBuilderFeeForHyperCoco(plan.input.address);
     if (onChainTenthsBps >= requiredTenthsBps) {
-      await markBuilderApproved(plan.input.address, Math.round(onChainTenthsBps / 10));
+      await markBuilderApproved(plan.input.address, Math.floor(onChainTenthsBps / 10));
       logger.info(
         { address: plan.input.address, onChainTenthsBps },
         'executor.live: builder approval reconciled from chain (DB flag was stale)',
@@ -155,6 +170,38 @@ async function executeLive(plan: TradePlan): Promise<ExecutionResult> {
   }
   if (!user.agentKmsKeyId) {
     throw new ExecutorError('AGENT_KEY_MISSING', 'Agent 私钥缺失。');
+  }
+
+  // A persisted opening plan must still match today's builder address and fee
+  // policy when it reaches the exchange. This prevents an old preview from
+  // charging a stale operator or referral rate. A reduce-only exit intentionally
+  // drops its old builder field so a policy change never blocks or misattributes
+  // an exit.
+  const orderAction = plan.actions.find((action) => action.step === 'order');
+  if (!orderAction) throw new ExecutorError('ORDER_FAILED', '订单计划缺少主订单。');
+  const plannedOrderPayload = orderAction.payload as Parameters<typeof exchange.order>[0];
+  if (plan.intent !== 'close') {
+    const currentFeePolicy = feePolicy(user.referredBy);
+    if (!currentFeePolicy && plannedOrderPayload.builder) {
+      throw new ExecutorError(
+        'BUILDER_FEE_POLICY_MISMATCH',
+        'Builder fee settings changed. Refresh the plan.',
+      );
+    }
+    if (currentFeePolicy) {
+      const plannedBuilder = (plannedOrderPayload as { builder?: { b?: unknown; f?: unknown } })
+        .builder;
+      const builderMatches =
+        typeof plannedBuilder?.b === 'string' &&
+        plannedBuilder.b.toLowerCase() === currentFeePolicy.builder &&
+        plannedBuilder.f === currentFeePolicy.chargedTenths;
+      if (!builderMatches) {
+        throw new ExecutorError(
+          'BUILDER_FEE_POLICY_MISMATCH',
+          '订单预览中的 Builder 手续费规则已变化。为避免按过期规则开仓，本次没有发送订单，请重新预览并确认。',
+        );
+      }
+    }
   }
 
   const agentPrivateKey = await loadAndUpgradeAgentKey({
@@ -192,46 +239,68 @@ async function executeLive(plan: TradePlan): Promise<ExecutionResult> {
   // into a friendly, actionable message. NOTE 2: Agent keys cannot move funds
   // (usdClassTransfer is a master-signed action), so we can't auto-bridge anyway.
 
-  // 2) updateLeverage — ABORT the whole plan if this fails. It's the first action
-  //    and has no side effects (it only sets the account's leverage for this asset),
-  //    so bailing here places NO order. Proceeding on failure would fill the order
-  //    at whatever leverage the exchange currently has (e.g. a stale 40x isolated
-  //    instead of the confirmed 5x cross) — margin + liq price would silently differ
-  //    from the card the user approved. Safer to fail fast and let the user retry.
-  try {
-    await withRetry429(() =>
-      exchange.updateLeverage({
-        asset: plan.coinMeta.assetIndex,
-        isCross: !plan.coinMeta.onlyIsolated,
-        leverage: plan.derived.leverage,
-      }),
-    );
-    actions.push({ step: 'updateLeverage', status: 'ok' });
-  } catch (err) {
-    const m = (err as Error).message;
-    logger.error({ planId: plan.id, err: m }, 'executor.live: updateLeverage failed (aborting)');
-    actions.push({ step: 'updateLeverage', status: 'failed', error: m });
-    if (m.includes('does not exist')) {
-      // HL reports the recovered signer when it has no account/agent registry
-      // entry — the agent authorization expired or was pruned (see preflight).
-      throw new ExecutorError('AGENT_NOT_REGISTERED', agentNotRegisteredMessage(m));
+  // 2) updateLeverage — ABORT an opening plan if this fails. A reduce-only close
+  // must never be blocked by an unrelated setting update. In particular, close
+  // plans preserve a position's existing isolated/cross mode and do not try to
+  // rewrite it as the exchange default.
+  if (plan.intent !== 'close') {
+    const settings = plan.actions.find((action) => action.step === 'updateLeverage')?.payload;
+    if (
+      typeof settings?.isCross !== 'boolean' ||
+      settings.asset !== plan.coinMeta.assetIndex ||
+      settings.leverage !== plan.derived.leverage ||
+      (settings.isCross && plan.coinMeta.onlyIsolated)
+    ) {
+      throw new ExecutorError(
+        'LEVERAGE_FAILED',
+        'Reviewed leverage settings are missing or invalid.',
+      );
     }
-    throw new ExecutorError(
-      'LEVERAGE_FAILED',
-      `设置杠杆失败，已取消下单（未产生任何仓位）。请稍后重试。原因：${m}`,
-    );
+    const isCross = settings.isCross;
+    await requireCurrentConsent();
+    try {
+      await withRetry429(() =>
+        exchange.updateLeverage({
+          asset: plan.coinMeta.assetIndex,
+          isCross,
+          leverage: plan.derived.leverage,
+        }),
+      );
+      actions.push({ step: 'updateLeverage', status: 'ok' });
+    } catch (err) {
+      const m = (err as Error).message;
+      logger.error({ planId: plan.id, err: m }, 'executor.live: updateLeverage failed (aborting)');
+      actions.push({ step: 'updateLeverage', status: 'failed', error: m });
+      if (m.includes('does not exist')) {
+        // HL reports the recovered signer when it has no account/agent registry
+        // entry — the agent authorization expired or was pruned (see preflight).
+        throw new ExecutorError('AGENT_NOT_REGISTERED', agentNotRegisteredMessage(m));
+      }
+      throw new ExecutorError(
+        'LEVERAGE_FAILED',
+        `设置杠杆失败，已取消下单（未产生任何仓位）。请稍后重试。原因：${m}`,
+      );
+    }
   }
 
   // 3) Open order with builder code
   let openOid: number | undefined;
+  let filledSz = 0;
   try {
-    const openPayload = plan.actions[1]?.payload as Parameters<typeof exchange.order>[0];
-    const res = await withRetry429(() => exchange.order(openPayload));
+    const { builder: _staleBuilder, ...closePayload } =
+      plannedOrderPayload as typeof plannedOrderPayload & {
+        builder?: unknown;
+      };
+    const openPayload = plan.intent === 'close' ? closePayload : plannedOrderPayload;
+    const res = await withRetry429(async () => {
+      if (plan.intent !== 'close') await requireCurrentConsent();
+      return exchange.order(openPayload);
+    });
     // An IOC open can return ok with zero fill (no resting price crossed).
     // Treating that as a position and then trying to attach a reduceOnly
     // stop produces a scary "STOPLOSS_FAILED" even though nothing opened.
     // Detect the no-fill and stop cleanly instead.
-    const filledSz = extractFilledSize(res);
+    filledSz = extractFilledSize(res);
     if (filledSz <= 0) {
       actions.push({ step: 'order', status: 'failed', error: 'IOC 未成交（无对手价）' });
       throw new ExecutorError(
@@ -241,6 +310,15 @@ async function executeLive(plan: TradePlan): Promise<ExecutionResult> {
     }
     actions.push({ step: 'order', status: 'ok', oid: extractOid(res), filledSize: filledSz });
     openOid = extractOid(res);
+    if (hooks && plan.intent !== 'close') {
+      // Start the checkpoint immediately. Protection must not wait on database I/O.
+      void hooks.persistFill(filledSz, openOid).catch(() => {
+        logger.error(
+          { planId: plan.id, openOid },
+          'Opening fill checkpoint unavailable. Reconcile by cloid.',
+        );
+      });
+    }
     logger.info(
       { planId: plan.id, oid: openOid, filledSz, sizeCoin: plan.derived.sizeCoin },
       'executor.live: open order filled',
@@ -278,10 +356,28 @@ async function executeLive(plan: TradePlan): Promise<ExecutionResult> {
   }
 
   // 4) Stop-loss (if present in plan)
-  if (plan.derived.stopLossPx != null && plan.actions.length >= 3) {
+  // Preserve the reviewed plan for auditing. Both protection orders cover only
+  // the increment actually filled, never an unrelated position in this asset.
+  const protectionPayload = (step: 'stopLoss' | 'takeProfit') => {
+    const source = plan.actions.find((item) => item.step === step)?.payload as
+      | Parameters<typeof exchange.order>[0]
+      | undefined;
+    const trigger = source?.orders[0];
+    if (
+      !source ||
+      source.orders.length !== 1 ||
+      !trigger?.r ||
+      trigger.a !== plan.coinMeta.assetIndex ||
+      trigger.b !== (plan.derived.side === 'short')
+    )
+      throw new Error('Invalid protective order');
+    return { ...source, orders: [{ ...trigger, s: String(filledSz) }] };
+  };
+  if (plan.derived.stopLossPx != null) {
     try {
-      const slPayload = plan.actions[2]?.payload as Parameters<typeof exchange.order>[0];
+      const slPayload = protectionPayload('stopLoss');
       const slRes = await withRetry429(() => exchange.order(slPayload));
+      assertTriggerAccepted(slRes);
       actions.push({ step: 'stopLoss', status: 'ok', oid: extractOid(slRes) });
       logger.info({ planId: plan.id }, 'executor.live: stop-loss placed');
     } catch (slErr) {
@@ -304,7 +400,10 @@ async function executeLive(plan: TradePlan): Promise<ExecutionResult> {
               a: plan.coinMeta.assetIndex,
               b: isCloseBuy,
               p: String(closePx),
-              s: String(plan.derived.sizeCoin),
+              // An IOC can partially fill. Only close the amount proven by the
+              // exchange response, never the planned size, which could reduce
+              // an unrelated position in the same asset.
+              s: String(filledSz),
               r: true,
               t: { limit: { tif: 'Ioc' as const } },
               c: planCloid(plan.id, 'emergency-close'),
@@ -312,7 +411,33 @@ async function executeLive(plan: TradePlan): Promise<ExecutionResult> {
           ],
           grouping: 'na' as const,
         };
-        await withRetry429(() => exchange.order(emergencyPayload));
+        const closeRes = await withRetry429(() => exchange.order(emergencyPayload));
+        const closedSize = extractFilledSize(closeRes);
+        const closeOid = extractOid(closeRes);
+        const exposure = { filledSize: filledSz, oid: openOid, closedSize, closeOid };
+        // A successful exchange envelope does not prove an IOC fully filled.
+        // Keep the incident reconcilable until the exact opening exposure is
+        // covered by the emergency close.
+        if (closedSize !== filledSz || closeOid == null) {
+          actions.push({
+            step: 'emergencyClose',
+            status: 'failed',
+            oid: closeOid,
+            filledSize: closedSize,
+            error: `Emergency close filled ${closedSize} of ${filledSz}.`,
+          });
+          throw new ExecutorError(
+            'STOPLOSS_FAILED',
+            `止损单失败，紧急平仓仅成交 ${closedSize}/${filledSz}。立即去 HL UI 检查仓位。`,
+            exposure,
+          );
+        }
+        actions.push({
+          step: 'emergencyClose',
+          status: 'ok',
+          oid: closeOid,
+          filledSize: closedSize,
+        });
         actions.push({
           step: 'stopLoss',
           status: 'failed',
@@ -321,6 +446,7 @@ async function executeLive(plan: TradePlan): Promise<ExecutionResult> {
         throw new ExecutorError(
           'NAKED_POSITION_EMERGENCY_CLOSED',
           `止损单失败，已紧急市价平仓。原错误：${(slErr as Error).message}`,
+          exposure,
         );
       } catch (closeErr) {
         if (closeErr instanceof ExecutorError) throw closeErr;
@@ -336,6 +462,7 @@ async function executeLive(plan: TradePlan): Promise<ExecutionResult> {
         throw new ExecutorError(
           'STOPLOSS_FAILED',
           `止损 + 紧急平仓都失败！立即去 HL UI 检查仓位！${(closeErr as Error).message}`,
+          { filledSize: filledSz, oid: openOid, closedSize: 0 },
         );
       }
     }
@@ -349,8 +476,9 @@ async function executeLive(plan: TradePlan): Promise<ExecutionResult> {
   const tpAction = plan.actions.find((a) => a.step === 'takeProfit');
   if (plan.derived.takeProfitPx != null && tpAction) {
     try {
-      const tpPayload = tpAction.payload as Parameters<typeof exchange.order>[0];
+      const tpPayload = protectionPayload('takeProfit');
       const tpRes = await withRetry429(() => exchange.order(tpPayload));
+      assertTriggerAccepted(tpRes);
       actions.push({ step: 'takeProfit', status: 'ok', oid: extractOid(tpRes) });
       logger.info({ planId: plan.id }, 'executor.live: take-profit placed');
     } catch (tpErr) {
@@ -403,13 +531,23 @@ async function executeLive(plan: TradePlan): Promise<ExecutionResult> {
   };
 }
 
+function assertTriggerAccepted(res: unknown) {
+  const status = (res as { response?: { data?: { statuses?: unknown[] } } })?.response?.data
+    ?.statuses?.[0];
+  if (extractOid(res) == null && status !== 'waitingForTrigger')
+    throw new Error('No protective order acknowledgement');
+}
+
 function extractFilledSize(res: unknown): number {
   const statuses = (res as { response?: { data?: { statuses?: unknown[] } } })?.response?.data
     ?.statuses;
-  if (!Array.isArray(statuses) || statuses.length === 0) return 0;
-  const first = statuses[0] as { filled?: { totalSz?: string } };
+  const first = statuses?.[0] as { filled?: { totalSz?: string }; error?: string } | undefined;
+  if (first?.error) return 0;
   const sz = first?.filled?.totalSz;
-  return sz ? Number(sz) : 0;
+  if (!sz || !Number.isFinite(Number(sz)) || Number(sz) < 0) {
+    throw new Error('Missing or invalid IOC fill quantity');
+  }
+  return Number(sz);
 }
 
 /**

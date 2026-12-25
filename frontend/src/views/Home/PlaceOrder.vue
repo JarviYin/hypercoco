@@ -77,7 +77,7 @@
         <div class="preview-line"><span>{{ isZh ? '委托价值' : 'Order Value' }}</span><b class="mono tnum">${{ amountUsd.toFixed(2) }}</b></div>
         <div class="preview-line"><span>{{ isZh ? '所需保证金' : 'Margin Required' }}</span><b class="mono tnum">${{ marginRequiredUsd.toFixed(2) }}</b></div>
         <div class="preview-line"><span>{{ isZh ? '预估滑点' : 'Est. Slippage' }}</span><b class="mono tnum">{{ orderForm.type === 'market' ? '≤ 2.00%' : '0.00%' }}</b></div>
-        <div class="preview-line"><span>{{ t('reviewEstFee') }} (0.04% / 4bps)</span><b class="mono tnum">≈ ${{ previewFee.toFixed(2) }}</b></div>
+        <div v-if="tradingReadiness" class="preview-line"><span>{{ t('reviewEstFee') }} ({{ Number((effectiveBuilderFeeBps / 100).toFixed(3)) }}% / {{ effectiveBuilderFeeBps }}bps)</span><b class="mono tnum">≈ ${{ previewFee.toFixed(2) }}</b></div>
       </div>
 
       <div v-if="embedded" class="acct-overview">
@@ -95,7 +95,7 @@
         <div class="review-row"><span>{{ t('size') }}</span><strong>{{ amount }} {{ displayCoin(coin.universe.name) }} <span class="muted">(≈ ${{ amountUsd.toFixed(2) }})</span></strong></div>
         <div class="review-row"><span>{{ orderForm.type === 'market' ? t('orderMarkPrice') : t('orderPrice') }}</span><strong>${{ previewEntry }}</strong></div>
         <div class="review-row"><span>{{ t('leverage') }}</span><strong>{{ previewLeverage }}x <span class="muted">{{ assetData?.leverage.type ? t(assetData.leverage.type) : '' }}</span></strong></div>
-        <div class="review-row"><span>{{ t('reviewEstFee') }}</span><strong title="0.04%">≈ ${{ previewFee.toFixed(2) }}</strong></div>
+        <div class="review-row"><span>{{ t('reviewEstFee') }}</span><strong :title="`${effectiveBuilderFeeBps} bps`">≈ ${{ previewFee.toFixed(2) }}</strong></div>
         <div v-if="previewLiq" class="review-row"><span>{{ t('reviewEstLiq') }}</span><strong class="short">≈ ${{ previewLiq }}</strong></div>
         <div v-if="showTpsl && tpPrice" class="review-row"><span>{{ t('tp') }}</span><strong class="long">${{ tpPrice }}</strong></div>
         <div v-if="showTpsl && slPrice" class="review-row"><span>{{ t('sl') }}</span><strong class="short">${{ slPrice }}</strong></div>
@@ -130,6 +130,7 @@ import UpdateLeverageSlider from './UpdateLeverageSlider.vue'
 import TpSl from './TpSl.vue'
 import useTpSl from '@/hooks/useTpSl'
 import useI18n from '@/hooks/useI18n'
+import useTradingReadiness, { type TradingReadiness } from '@/hooks/useTradingReadiness'
 
 const { t, locale } = useI18n()
 const isZh = computed(() => String(locale.value || '').toLowerCase().startsWith('zh'))
@@ -139,7 +140,8 @@ const emit = defineEmits<{ (e: 'close'): void }>()
 const { dialogWidth } = useMobile()
 const { walletAddress } = useWallet()
 const { assetPositions, summaryInfo, unrealizedPnl } = useAccount()
-const { placeOrder, consolidateSpotForTrading, consolidateForStockTrading, getActiveAssetData } = useOrder()
+const { placeOrder, getActiveAssetData } = useOrder()
+const { load: loadReadiness, assertSessionAccount } = useTradingReadiness()
 const { checkTpSl } = useTpSl()
 
 const assetData = ref<ActiveAssetData | null>(null)
@@ -158,7 +160,10 @@ const showChangeLeverageSlider = ref(false)
 const showConfirm = ref(false)
 const builtOrders = ref<OrderParameters['orders']>([])
 const orderIdempotencyKey = ref('')
+const previewAccount = ref('')
+const previewRate = ref<number>()
 const placing = ref(false)
+const tradingReadiness = ref<TradingReadiness | null>(null)
 
 function fallbackCoinPx(coin: PerpItem): number {
   const px = Number(coin.assetCtx.midPx || coin.assetCtx.markPx || coin.assetCtx.oraclePx)
@@ -205,6 +210,13 @@ const updateAssetData = async () => {
   assetData.value = await getActiveAssetData(props.coin.universe.name)
 }
 
+watch([walletAddress, () => props.coin.universe.name], () => {
+  builtOrders.value = []
+  showConfirm.value = false
+  previewAccount.value = ''
+  previewRate.value = undefined
+  tradingReadiness.value = null
+}, { flush: 'sync' })
 watch(walletAddress, (addr) => { if (isValidEvmAddress(addr)) void updateAssetData().catch(() => {}); else assetData.value = null })
 watch(reduceOnly, (v) => { if (v) showTpsl.value = false })
 watch(() => props.coin.universe.name, async () => {
@@ -219,19 +231,17 @@ onMounted(async () => {
   interval = setInterval(() => { if (isValidEvmAddress(walletAddress.value) && (typeof document === 'undefined' || !document.hidden)) updateAssetData().catch(() => {}) }, 10_000)
   if (!isValidEvmAddress(walletAddress.value)) { assetData.value = null; return }
   try { await updateAssetData() } catch { return }
-  if (!assetData.value) return
-  const availableUsd = Math.max(Number(assetData.value?.availableToTrade?.[0] ?? 0), Number(assetData.value?.availableToTrade?.[1] ?? 0))
-  if (availableUsd < 10) {
-    const moved = props.coin.universe.name.includes(':') ? await consolidateForStockTrading(availableUsd) : await consolidateSpotForTrading(availableUsd)
-    if (moved) void updateAssetData()
-  }
+  void loadReadiness().then((value) => { tradingReadiness.value = value }).catch(() => { tradingReadiness.value = null })
+  // Opening a market must be read-only. Collateral moves only happen after
+  // the user reviews and explicitly confirms an opening order in placeOrder.
 })
 onUnmounted(() => { if (interval) clearInterval(interval) })
 
 const previewEntry = computed(() => (orderForm.value.type === 'market' ? activeMarkPx.value : Number(orderForm.value.price)))
 const previewLeverage = computed(() => Number(assetData.value?.leverage.value) || props.coin.universe.maxLeverage || 1)
 const marginRequiredUsd = computed(() => Number((amountUsd.value / Math.max(1, previewLeverage.value)).toFixed(2)) || 0)
-const previewFee = computed(() => Number((Number(amountUsd.value) * 0.0004).toFixed(2)))
+const effectiveBuilderFeeBps = computed(() => tradingReadiness.value?.effectiveBuilderFeeBps ?? tradingReadiness.value?.builderFeeBps ?? 0)
+const previewFee = computed(() => Number((Number(amountUsd.value) * effectiveBuilderFeeBps.value / 10_000).toFixed(2)))
 const previewLiq = computed(() => {
   const lev = previewLeverage.value, entry = previewEntry.value
   if (!lev || !entry || !Number.isFinite(entry)) return null
@@ -256,7 +266,7 @@ function buildOrders(): OrderParameters['orders'] {
   return orders
 }
 
-const handleReview = () => {
+const handleReview = async () => {
   try {
     checkAmount(amount.value)
     if (!reduceOnly.value) {
@@ -266,6 +276,16 @@ const handleReview = () => {
     if (orderForm.value.type === 'limit') checkAmount(Number(orderForm.value.price))
     else if (activeMarkPx.value <= 0) throw new Error(t('orderFailedRetry'))
     if (showTpsl.value && !reduceOnly.value && !checkTpSl(Number(tpPrice.value), Number(slPrice.value), previewEntry.value, orderForm.value.side === 'buy', false)) throw new Error(t('errTpSlInvalid'))
+    const account = assertSessionAccount()
+    const market = props.coin.universe.name
+    if (!reduceOnly.value) {
+      tradingReadiness.value = await loadReadiness()
+      if (tradingReadiness.value.address?.toLowerCase() !== account || !tradingReadiness.value.walletActionsEnabled) throw new Error(t('orderFailedRetry'))
+      if (!tradingReadiness.value.canConfirm) throw new Error(isZh.value ? '真实交易当前未就绪。' : 'Live trading is not ready yet.')
+    }
+    if (account !== assertSessionAccount() || market !== props.coin.universe.name) throw new Error(t('orderFailedRetry'))
+    previewAccount.value = account
+    previewRate.value = reduceOnly.value ? undefined : tradingReadiness.value?.effectiveBuilderFeeBps
     builtOrders.value = buildOrders()
     orderIdempotencyKey.value = crypto.randomUUID()
     showConfirm.value = true
@@ -274,10 +294,14 @@ const handleReview = () => {
 
 const confirmAndPlace = async () => {
   try {
+    if (!previewAccount.value || previewAccount.value !== assertSessionAccount() || !builtOrders.value.length) {
+      showConfirm.value = false
+      throw new Error(t('orderFailedRetry'))
+    }
     placing.value = true
     await placeOrder(
       { orders: builtOrders.value, grouping: builtOrders.value.length > 1 ? 'normalTpsl' : 'na' },
-      { marginNeededUsd: Number(amountUsd.value) / Math.max(1, Number(assetData.value?.leverage.value) || 1), coin: props.coin.universe.name, idempotencyKey: orderIdempotencyKey.value },
+      { marginNeededUsd: Number(amountUsd.value) / Math.max(1, Number(assetData.value?.leverage.value) || 1), coin: props.coin.universe.name, idempotencyKey: orderIdempotencyKey.value, expectedFeeBps: previewRate.value },
     )
     ElMessage.success(t('orderPlacedOk'))
     showConfirm.value = false

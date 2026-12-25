@@ -1,9 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { requireExpectedAccount } from '../auth/expected-account.js';
 import { requireAuth } from '../auth/middleware.js';
 import { HlAccountClient } from '../hyperliquid/account-client.js';
 import { getOpenOrders, getPositions } from '../hyperliquid/account.js';
 import { exchangeFor } from '../hyperliquid/exchange.js';
+import { feePolicy, feeSnapshot } from '../hyperliquid/fees.js';
 import { maxBuilderFeeForHyperCoco } from '../hyperliquid/info.js';
 import { HlTradingClient } from '../hyperliquid/trading-client.js';
 import { prisma } from '../lib/db.js';
@@ -158,6 +160,7 @@ async function userExchange(address: string) {
       id: true,
       agentApprovedAt: true,
       agentKmsKeyId: true,
+      referredBy: true,
       builderApproved: true,
       builderMaxFeeBps: true,
     },
@@ -175,6 +178,7 @@ async function userExchange(address: string) {
   return {
     userId: user.id,
     exchange: exchangeFor(key),
+    referredBy: user.referredBy,
     builderApproved: user.builderApproved,
     builderMaxFeeBps: user.builderMaxFeeBps ?? null,
   };
@@ -200,15 +204,6 @@ async function requireLiveMutationReadiness(address: string) {
     );
   }
   return readiness;
-}
-
-/** Builder fee, attached ONLY when the user approved it (else HL rejects). */
-function builderField(approved: boolean) {
-  if (!approved || !env.HYPERCOCO_BUILDER_ADDRESS) return undefined;
-  return {
-    b: env.HYPERCOCO_BUILDER_ADDRESS as `0x${string}`,
-    f: env.HYPERCOCO_BUILDER_FEE_BPS * 10, // bps → tenths-of-bps (4bps = 40 = 0.04%)
-  };
 }
 
 function humanizeHlError(msg: string, isBuilderDexOrder = false): string {
@@ -307,7 +302,7 @@ export async function tradeActionRoutes(app: FastifyInstance): Promise<void> {
   // Place order(s) (open / close / limit / TP-SL — all are HL orders).
   app.post(
     '/api/trading/order',
-    { preHandler: [geoblockTrading, requireAuth] },
+    { preHandler: [geoblockTrading, requireAuth, requireExpectedAccount] },
     async (req, reply) => {
       const parsed = orderSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -325,25 +320,33 @@ export async function tradeActionRoutes(app: FastifyInstance): Promise<void> {
           // not impose an additional asset, notional, leverage or stop policy.
           await requireLiveMutationReadiness(req.user.sub);
         }
-        const { userId, exchange, builderApproved, builderMaxFeeBps } = await userExchange(
-          req.user.sub,
-        );
+        const { userId, exchange, referredBy, builderApproved, builderMaxFeeBps } =
+          await userExchange(req.user.sub);
         // Parity with the TG executor: reconcile a stale DB flag (or an older
         // lower-bps approval like 1bps when current fee is 4bps) against on-chain
         // truth, then ENFORCE — opening orders require builder approval;
         // reduce-only (closes) never do, so a user is never trapped.
-        const requiredTenthsBps = Math.max(1, env.HYPERCOCO_BUILDER_FEE_BPS * 10);
+        const policy = feePolicy(referredBy);
+        const previewRate = req.headers['x-hypercoco-fee-tenths'];
+        if (
+          hasOpen &&
+          previewRate !== undefined &&
+          previewRate !== String(policy?.chargedTenths ?? 0)
+        ) {
+          return reply.code(409).send({ error: 'FeePolicyChanged', code: 'FEE_POLICY_CHANGED' });
+        }
+        const requiredTenthsBps = policy?.baseTenths ?? 0;
         let approved =
           builderApproved &&
           (builderMaxFeeBps == null || builderMaxFeeBps >= env.HYPERCOCO_BUILDER_FEE_BPS);
-        if (!approved) {
+        if (hasOpen && policy && !approved) {
           const onChainTenthsBps = await maxBuilderFeeForHyperCoco(req.user.sub);
           if (onChainTenthsBps >= requiredTenthsBps) {
             approved = true;
-            await markBuilderApproved(req.user.sub, Math.round(onChainTenthsBps / 10));
+            await markBuilderApproved(req.user.sub, Math.floor(onChainTenthsBps / 10));
           }
         }
-        if (hasOpen && !approved) {
+        if (hasOpen && policy && !approved) {
           throw new TradeActionError(
             'BUILDER_NOT_APPROVED',
             `需先完成手续费授权才能通过 HyperCoco 开仓（一次性签名，${(env.HYPERCOCO_BUILDER_FEE_BPS / 100).toFixed(2).replace(/\.?0+$/, '')}%）。去 hypercoco.com/onboard 点「签署手续费授权」即可，平仓不受影响。`,
@@ -352,6 +355,7 @@ export async function tradeActionRoutes(app: FastifyInstance): Promise<void> {
         const prepared = await prepareManualExecution({
           userId,
           request: parsed.data,
+          feePolicy: (approved && policy ? await feeSnapshot(policy) : null) ?? undefined,
           network: env.HL_MAINNET ? 'mainnet' : 'testnet',
         });
         reply.header('X-HyperCoco-Execution-Id', prepared.execution.id);
@@ -359,6 +363,21 @@ export async function tradeActionRoutes(app: FastifyInstance): Promise<void> {
           const replay = replayManualExecution(prepared.execution);
           reply.header('X-HyperCoco-Idempotent-Replay', 'true');
           return reply.send(replay);
+        }
+        if (prepared.replayed) {
+          const prior = (
+            prepared.execution.request as { feePolicy?: { chargedTenths: number; builder: string } }
+          ).feePolicy;
+          const expected = approved ? policy : null;
+          if (
+            prior?.chargedTenths !== expected?.chargedTenths ||
+            prior?.builder !== expected?.builder
+          ) {
+            throw new ManualExecutionConflict(
+              'IDEMPOTENCY_KEY_REUSED',
+              '手续费已变化，请重新预览订单。',
+            );
+          }
         }
         const claimed = await claimManualExecution(prepared.execution.id, userId);
         if (!claimed) {
@@ -368,7 +387,8 @@ export async function tradeActionRoutes(app: FastifyInstance): Promise<void> {
           );
         }
 
-        const builder = builderField(approved);
+        const builder =
+          approved && policy ? { b: policy.builder, f: policy.chargedTenths } : undefined;
         const arg = {
           orders: prepared.orders,
           grouping: parsed.data.grouping,
@@ -467,7 +487,7 @@ export async function tradeActionRoutes(app: FastifyInstance): Promise<void> {
   // Cancel resting order(s).
   app.post(
     '/api/trading/cancel',
-    { preHandler: [geoblockTrading, requireAuth] },
+    { preHandler: [geoblockTrading, requireAuth, requireExpectedAccount] },
     async (req, reply) => {
       const parsed = cancelSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -499,7 +519,7 @@ export async function tradeActionRoutes(app: FastifyInstance): Promise<void> {
   // Update leverage for an asset.
   app.post(
     '/api/trading/leverage',
-    { preHandler: [geoblockTrading, requireAuth] },
+    { preHandler: [geoblockTrading, requireAuth, requireExpectedAccount] },
     async (req, reply) => {
       const parsed = leverageSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -519,7 +539,7 @@ export async function tradeActionRoutes(app: FastifyInstance): Promise<void> {
   // Add / remove isolated margin.
   app.post(
     '/api/trading/isolated-margin',
-    { preHandler: [geoblockTrading, requireAuth] },
+    { preHandler: [geoblockTrading, requireAuth, requireExpectedAccount] },
     async (req, reply) => {
       const parsed = marginSchema.safeParse(req.body ?? {});
       if (!parsed.success) {

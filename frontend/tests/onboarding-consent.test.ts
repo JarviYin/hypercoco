@@ -36,13 +36,17 @@ function handler(file: string, name: string, dependencies: Record<string, unknow
   return module.exports as (...args: unknown[]) => Promise<void>
 }
 
-function onboarding(options: { authenticated?: boolean; agent?: boolean; builder?: boolean; reject?: 'agent' | 'fee'; auto?: boolean } = {}) {
+function onboarding(options: { authenticated?: boolean; agent?: boolean; builder?: boolean; reject?: 'agent' | 'fee'; auto?: boolean; walletActionsEnabled?: boolean; builderFeeBps?: number } = {}) {
   const calls: string[] = []
   const state = { agent: options.agent ?? false, builder: options.builder ?? false, reject: options.reject }
   const dependencies = {
     isAuthenticated: { value: options.authenticated ?? true },
     hasAgent: { get value() { return state.agent } },
     hasBuilder: { get value() { return state.builder } },
+    walletActionsEnabled: { value: options.walletActionsEnabled ?? true },
+    builderFeeBps: { value: options.builderFeeBps ?? 4 },
+    readyToTrade: { value: true },
+    isZh: { value: true },
     returnPath: { value: '/trade' },
     route: { query: options.auto ? { auto: '1', redirect: '/trade' } : {} },
     router: { replace: () => { calls.push('login') } },
@@ -55,7 +59,7 @@ function onboarding(options: { authenticated?: boolean; agent?: boolean; builder
       state.agent = true
     },
     approveBuilderFee: async (bps: number) => {
-      assert.equal(bps, 4)
+      assert.equal(bps, options.builderFeeBps ?? 4)
       calls.push('fee')
       if (state.reject === 'fee') throw Object.assign(new Error('User rejected'), { code: 4001 })
       state.builder = true
@@ -65,7 +69,7 @@ function onboarding(options: { authenticated?: boolean; agent?: boolean; builder
       success: (key: string) => { calls.push(key) },
       warning: (key: string) => { calls.push(key) },
       info: () => {},
-      error: () => { assert.fail('unexpected authorization error') },
+      error: (message: string) => { calls.push(`error:${message}`) },
     },
     WalletAccountMismatchError: class extends Error {},
     WalletAuthorizationError: class extends Error {},
@@ -116,6 +120,20 @@ test('an explicit action requests the agent first and the unchanged fee cap seco
   assert.equal(page.state.agent && page.state.builder, true)
 })
 
+test('a simulated or non-mainnet readiness state never starts a wallet authorization', async () => {
+  const page = onboarding({ walletActionsEnabled: false })
+  await page.activate()
+  assert.equal(page.calls.includes('agent'), false)
+  assert.equal(page.calls.includes('fee'), false)
+  assert.ok(page.calls.some(value => value.startsWith('error:')))
+})
+
+test('a custom operator cap is passed to approval independently of discounts', async () => {
+  const page = onboarding({ builderFeeBps: 7 })
+  await page.activate()
+  assert.deepEqual(page.calls.filter(value => value === 'agent' || value === 'fee'), ['agent', 'fee'])
+})
+
 test('rejecting the first signature leaves both permissions incomplete and allows retry', async () => {
   const page = onboarding({ reject: 'agent' })
   await page.activate()
@@ -149,7 +167,7 @@ test('English and Chinese explain two signatures and the fee authorization cap b
     const copy = JSON.parse(readFileSync(new URL(`../src/i18n/locales/${locale}.json`, import.meta.url), 'utf8'))
     for (const key of ['onboardStepTradingDesc', 'onboardTradingBody']) {
       assert.match(copy[key], /2/, `${locale}.${key} discloses the signature count`)
-      assert.match(copy[key], /0\.04%/, `${locale}.${key} discloses the fee cap`)
+      assert.match(copy[key], /\{feeCap\}/, `${locale}.${key} discloses the fee cap`)
     }
     assert.match(copy.onboardBuilderOnlyBody, /cap|上限/)
   }

@@ -10,6 +10,8 @@ import useAccount from "./useAccount";
 import i18n from "@/i18n";
 import { isValidEvmAddress, withHlRetry } from "@/utils/hlRetry";
 import { extractCancelStatusError } from "@/utils/order";
+import useTradingReadiness from './useTradingReadiness';
+import { confirmWalletTransfer } from '@/utils/wallet-confirm';
 
 // a is asset b is isBuy p is price s is size r is reduceOnly t is type
 
@@ -23,6 +25,7 @@ const useOrder = () => {
   const { infoClient, getExchangeClientForExternalWallet } = useClient();
   const { api } = useApi();
   const { walletAddress } = useWallet();
+  const { assertSessionAccount, assertWalletActionsReady } = useTradingReadiness();
   const openOrders = ref<FrontendOrder[]>([]);
   const openOrdersLoading = ref(false);
   const openOrdersLoadFailed = ref(false);
@@ -203,13 +206,13 @@ const useOrder = () => {
   };
 
   const bridgeSpotForOrder = async (
+    user: `0x${string}`,
     order: OrderParameters,
     marginNeededUsd?: number,
     coin?: string
   ) => {
     const opening = order.orders.filter((o) => !o.r);
     if (opening.length === 0) return; // closes/reduce-only need no new margin
-    const user = walletAddress.value as `0x${string}`;
     const needed =
       marginNeededUsd ?? opening.reduce((s, o) => s + Number(o.p) * Number(o.s), 0);
     // Authoritative gate first: availableToTrade is HL's own buying power and
@@ -223,6 +226,7 @@ const useOrder = () => {
     }
     let shortfall = 0;
     let spotFree = 0;
+    let reclaim = 0;
     try {
       const perp = await infoClient.clearinghouseState({ user });
       const perpFree = Math.max(
@@ -231,7 +235,7 @@ const useOrder = () => {
           (Number(perp.marginSummary.totalMarginUsed) || 0)
       );
       if (!(needed > perpFree)) return;
-      // Unified discriminator (see consolidateSpotForTrading): when the slot
+      // Unified-account discriminator: when the slot
       // view holds no more money than HL already counts, a transfer can't
       // help — skip the popup and let HL return the real "not enough" error.
       if (avail !== null) {
@@ -251,120 +255,48 @@ const useOrder = () => {
         // No idle spot USDC — money may be parked in the stock (xyz) account
         // from earlier stock trading. Pull the shortfall back so funds never
         // get one-way trapped there.
-        try {
-          const stockFree = await getStockFree();
-          if (stockFree >= 1) {
-            const back = Math.min(stockFree, (needed - perpFree) * 1.02 + 1);
-            ElMessage.info({ message: t("orderStockReclaimInfo"), duration: 10000, showClose: true });
-            await transferCoreStock(back, false);
-          }
-        } catch {
-          /* fall through — HL gives the real error */
+        const stockFree = await getStockFree(user);
+        if (stockFree >= 1) {
+          reclaim = Math.min(stockFree, (needed - perpFree) * 1.02 + 1);
         }
-        return;
+        if (!reclaim) return;
+      } else {
+        shortfall = Math.min(spotFree, (needed - perpFree) * 1.02 + 1);
       }
-      // Shortfall + 2% & $1 buffer (fees/price drift), capped at what spot has.
-      shortfall = Math.min(spotFree, (needed - perpFree) * 1.02 + 1);
     } catch {
       return; // read failure — don't block the order on the bridge's account
     }
+    if (reclaim) return transferCoreStock(user, reclaim, false);
     // Long-lived + closable: the wallet popup takes focus for longer than the
     // 3s default, and this is the only on-page explanation of why a transfer
     // signature suddenly appeared.
     ElMessage.info({ message: t("orderBridgeInfo"), duration: 10000, showClose: true });
-    try {
-      const exchangeClient = await getExchangeClientForExternalWallet(user);
-      await exchangeClient.usdClassTransfer({ amount: shortfall.toFixed(6), toPerp: true });
-    } catch (e) {
-      const msg = (e as Error).message || "";
-      if ((e as { code?: number }).code === 4001 || /reject|denied|cancell?ed/i.test(msg)) {
-        throw new Error(t("orderBridgeRejected"));
-      }
-      // Transfer failed for another reason — proceed; HL gives the real error.
-    }
-  };
-
-  /**
-   * Consolidate ALL free spot USDC into the perp slot when the perp slot can't
-   * even open a minimum order. Called when the ORDER FORM opens — this must
-   * happen BEFORE the form renders sizes, because HL's activeAssetData
-   * (maxTradeSzs/availableToTrade) is computed from the PERP slot only: a
-   * spot-funded user sees max size 0.0 ("no balance") and never even reaches
-   * submit, so a submit-time bridge alone is unreachable (live-verified on
-   * 0x62d5…fa78: spot $400, availableToTrade 0.0).
-   * Returns true if a transfer happened (caller should refresh asset data).
-   */
-  const consolidateSpotForTrading = async (availableUsd?: number): Promise<boolean> => {
-    const user = walletAddress.value as `0x${string}`;
-    if (!user) return false;
-    let spotFree = 0;
-    try {
-      const perp = await infoClient.clearinghouseState({ user });
-      const perpFree = Math.max(
-        0,
-        (Number(perp.marginSummary.accountValue) || 0) -
-          (Number(perp.marginSummary.totalMarginUsed) || 0)
-      );
-      if (perpFree >= 10) return false; // can open HL's $10 minimum — no need
-      const spot = await infoClient.spotClearinghouseState({ user });
-      const usdc = spot.balances.find((b) => b.coin === "USDC");
-      spotFree = usdc
-        ? Math.max(0, (Number(usdc.total) || 0) - (Number((usdc as { hold?: string }).hold) || 0))
-        : 0;
-      if (spotFree < 1) return false;
-      // Unified-account discriminator: a transfer can only ever help when the
-      // slot view holds MORE money than HL's already-counted buying power.
-      // Unified accounts read perp≈0 + full balance in spot — exactly the
-      // slot pattern of a standard spot-funded user — but their spot money is
-      // already IN availableToTrade, so moving it changes nothing and the
-      // popup is pure noise (founder-reported bug).
-      if (availableUsd !== undefined && perpFree + spotFree <= availableUsd + 1) {
-        return false;
-      }
-    } catch {
-      return false; // read failure — render the form as-is
-    }
-    ElMessage.info({ message: t("orderBridgeInfo"), duration: 10000, showClose: true });
-    try {
-      const exchangeClient = await getExchangeClientForExternalWallet(user);
-      // Move everything: trading is the product — idle spot USDC has no job
-      // here, and one signature now beats one per order. The withdraw bridge
-      // moves it back transparently whenever they cash out.
-      await exchangeClient.usdClassTransfer({
-        amount: (Math.floor(spotFree * 1e6) / 1e6).toFixed(6),
-        toPerp: true,
-      });
-      getClearinghouseState();
-      return true;
-    } catch (e) {
-      const msg = (e as Error).message || "";
-      if ((e as { code?: number }).code === 4001 || /reject|denied|cancell?ed/i.test(msg)) {
-        ElMessage.warning(t("orderBridgeRejected"));
-      }
-      return false;
-    }
+    const exchangeClient = await getExchangeClientForExternalWallet(user);
+    const confirmed = await confirmWalletTransfer({ amount: shortfall, source: 'Hyperliquid Spot', destination: 'Hyperliquid Perps' });
+    if (assertSessionAccount() !== user.toLowerCase()) throw new Error('Wallet changed');
+    await exchangeClient.usdClassTransfer({ amount: confirmed, toPerp: true });
   };
 
   /** Main-wallet-signed USDC move between the core perp account and the
    *  stock (HIP-3 xyz) account — the agent key cannot sign sendAsset, so this
    *  must happen in the browser, mirroring the spot→perp bridge. */
-  const transferCoreStock = async (amount: number, toStock: boolean) => {
-    const user = walletAddress.value as `0x${string}`;
+  const transferCoreStock = async (user: `0x${string}`, amount: number, toStock: boolean) => {
     const exchangeClient = await getExchangeClientForExternalWallet(user);
+    const confirmed = await confirmWalletTransfer({ amount, source: toStock ? 'Hyperliquid Perps' : 'Hyperliquid xyz', destination: toStock ? 'Hyperliquid xyz' : 'Hyperliquid Perps' });
+    if (assertSessionAccount() !== user.toLowerCase()) throw new Error('Wallet changed');
     await exchangeClient.sendAsset({
       destination: user,
       sourceDex: toStock ? "" : STOCK_DEX,
       destinationDex: toStock ? STOCK_DEX : "",
       token: USDC_TOKEN,
-      amount: (Math.floor(amount * 1e6) / 1e6).toFixed(6),
+      amount: confirmed,
       fromSubAccount: "",
     });
   };
 
   /** Free (movable) USDC in the stock dex account. `withdrawable` already
    *  excludes margin locked in positions. */
-  const getStockFree = async (): Promise<number> => {
-    const user = walletAddress.value as `0x${string}`;
+  const getStockFree = async (user: `0x${string}`): Promise<number> => {
     const st = await infoClient.clearinghouseState({ user, dex: STOCK_DEX });
     return Math.max(0, Number(st.withdrawable) || 0);
   };
@@ -378,6 +310,7 @@ const useOrder = () => {
    * showed them the resulting liq price.
    */
   const bridgeForStockOrder = async (
+    user: `0x${string}`,
     order: OrderParameters,
     marginNeededUsd?: number,
     coin?: string
@@ -395,9 +328,8 @@ const useOrder = () => {
     }
     let shortfall = 0;
     try {
-      const stockFree = await getStockFree();
+      const stockFree = await getStockFree(user);
       if (!(needed > stockFree)) return;
-      const user = walletAddress.value as `0x${string}`;
       const perp = await infoClient.clearinghouseState({ user });
       const coreFree = Math.max(0, Number(perp.withdrawable) || 0);
       if (coreFree < 1) return; // nothing to move — let HL respond
@@ -406,66 +338,31 @@ const useOrder = () => {
       return;
     }
     ElMessage.info({ message: t("orderStockBridgeInfo"), duration: 10000, showClose: true });
-    try {
-      await transferCoreStock(shortfall, true);
-    } catch (e) {
-      const msg = (e as Error).message || "";
-      if ((e as { code?: number }).code === 4001 || /reject|denied|cancell?ed/i.test(msg)) {
-        throw new Error(t("orderBridgeRejected"));
-      }
-    }
+    await transferCoreStock(user, shortfall, true);
   };
 
-  /**
-   * Called when the ORDER FORM opens on a STOCK coin: HL computes
-   * availableToTrade/maxTradeSzs from the xyz account only, so a user whose
-   * USDC sits in core perp (or spot) sees max size 0.0 and can never submit.
-   * Funding rule: with no open core positions all free collateral moves; with
-   * open positions only HALF moves — the rest stays as cross-margin cushion so
-   * this bridge can never be the thing that pushes a crypto position toward
-   * liquidation. Submit-time bridging tops up the exact shortfall if needed.
-   * Returns true if a transfer happened (caller should refresh asset data).
-   */
-  const consolidateForStockTrading = async (availableUsd?: number): Promise<boolean> => {
-    const user = walletAddress.value as `0x${string}`;
-    if (!user) return false;
-    let moveAmount = 0;
-    try {
-      if ((await getStockFree()) >= 10) return false; // can open HL's $10 min
-      // Pull idle spot USDC into core perp first so it can ride along.
-      // (availableUsd keeps the unified discriminator active inside.)
-      await consolidateSpotForTrading(availableUsd);
-      const perp = await infoClient.clearinghouseState({ user });
-      const coreFree = Math.max(0, Number(perp.withdrawable) || 0);
-      const hasCorePositions = (Number(perp.marginSummary.totalMarginUsed) || 0) > 0;
-      moveAmount = hasCorePositions ? coreFree / 2 : coreFree;
-      if (moveAmount < 1) return false;
-    } catch {
-      return false; // read failure — render the form as-is
-    }
-    ElMessage.info({ message: t("orderStockBridgeInfo"), duration: 10000, showClose: true });
-    try {
-      await transferCoreStock(moveAmount, true);
-      getClearinghouseState();
-      return true;
-    } catch (e) {
-      const msg = (e as Error).message || "";
-      if ((e as { code?: number }).code === 4001 || /reject|denied|cancell?ed/i.test(msg)) {
-        ElMessage.warning(t("orderBridgeRejected"));
-      }
-      return false;
-    }
-  };
 
   const placeOrder = async (
     order: OrderParameters,
-    opts?: { marginNeededUsd?: number; coin?: string; idempotencyKey?: string }
+    opts?: { marginNeededUsd?: number; coin?: string; idempotencyKey?: string; expectedFeeBps?: number }
   ) => {
-    if (order.orders.some((o) => isStockAssetId(o.a))) {
-      await bridgeForStockOrder(order, opts?.marginNeededUsd, opts?.coin);
-    } else {
-      await bridgeSpotForOrder(order, opts?.marginNeededUsd, opts?.coin);
+    const account = assertSessionAccount();
+    const hasOpeningOrder = order.orders.some((o) => !o.r);
+    // Collateral bridges are browser-wallet mutations. They are deliberately
+    // deferred until the user confirms an order and are unavailable outside
+    // the live mainnet readiness state. Reduce-only exits bypass this branch.
+    if (hasOpeningOrder) {
+      const readiness = await assertWalletActionsReady();
+      if (opts?.expectedFeeBps !== undefined && readiness.effectiveBuilderFeeBps !== opts.expectedFeeBps) {
+        throw new Error('Builder fee changed. Review the order again before signing.')
+      }
+      if (order.orders.some((o) => isStockAssetId(o.a))) {
+        await bridgeForStockOrder(account as `0x${string}`, order, opts?.marginNeededUsd, opts?.coin);
+      } else {
+        await bridgeSpotForOrder(account as `0x${string}`, order, opts?.marginNeededUsd, opts?.coin);
+      }
     }
+    if (assertSessionAccount() !== account) throw new Error('Wallet changed');
     // Unified agent: the backend signs with the user's KMS agent (the same one
     // AI Pro / TG / copy-trading use) and attaches the builder fee when approved.
     // The browser no longer holds an agent key. On failure the backend returns a
@@ -477,7 +374,10 @@ const useOrder = () => {
         // One explicit review creates one stable key. The backend persists it
         // before signing and returns the original response on an HTTP retry.
         idempotencyKey: opts?.idempotencyKey ?? crypto.randomUUID(),
-      });
+      }, { headers: {
+        'X-HyperCoco-Account': account,
+        ...(opts?.expectedFeeBps === undefined ? {} : { 'X-HyperCoco-Fee-Tenths': String(Math.round(opts.expectedFeeBps * 10)) }),
+      } });
     } finally {
       // A linked batch can be partially accepted (for example, parent filled
       // while a protection child was rejected). Always refresh both views on
@@ -488,6 +388,7 @@ const useOrder = () => {
   };
 
   const cancelOrder = async (order: FrontendOrder) => {
+    const account = assertSessionAccount();
     const assetId = findMarketMeta(order.coin)?.assetId;
     if (assetId === undefined) {
       ElMessage.error(t("errAssetNotFound"));
@@ -497,7 +398,7 @@ const useOrder = () => {
       // Unified agent: cancel via the backend KMS agent (see placeOrder).
       const res = await api.post("/api/trading/cancel", {
         cancels: [{ a: assetId, o: order.oid }],
-      });
+      }, { headers: { 'X-HyperCoco-Account': account } });
       const statusErr = extractCancelStatusError(res);
       if (statusErr) {
         throw new Error(statusErr);
@@ -515,8 +416,6 @@ const useOrder = () => {
 
   return {
     placeOrder,
-    consolidateSpotForTrading,
-    consolidateForStockTrading,
     getActiveAssetData,
     openOrders,
     openOrdersLoading,

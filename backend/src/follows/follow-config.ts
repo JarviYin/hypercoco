@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { logger } from '../lib/logger.js';
 import { redis } from '../lib/redis.js';
 
@@ -36,9 +37,6 @@ export const DEFAULT_FOLLOW_V21_CONFIG: FollowV21Config = {
   autoPauseOnLeadDrift: true,
   lastAutoPauseReason: null,
 };
-
-const KEY_PREFIX = 'follow:v21:cfg:';
-const cfgKey = (followId: string): string => `${KEY_PREFIX}${followId}`;
 
 export function normalizeFollowV21Config(
   partial: Partial<FollowV21Config> | null | undefined,
@@ -109,55 +107,92 @@ export function normalizeFollowV21Config(
   };
 }
 
-export async function readFollowV21Config(followId: string): Promise<FollowV21Config> {
-  try {
-    const raw = await redis.get(cfgKey(followId));
-    if (!raw) return { ...DEFAULT_FOLLOW_V21_CONFIG };
-    return normalizeFollowV21Config(JSON.parse(raw) as Partial<FollowV21Config>);
-  } catch (err) {
-    logger.warn({ followId, err: (err as Error).message }, 'follow-config: read failed');
-    return { ...DEFAULT_FOLLOW_V21_CONFIG };
-  }
+const riskSchema = z
+  .object({
+    sizingMode: z.enum(['fixed_notional', 'proportional']),
+    fixedOrderUsd: z.number().min(10).max(50_000).nullable(),
+    maxOpenPositions: z.number().int().min(1).max(20),
+    syncFreshPositions: z.boolean(),
+    freshSyncedAt: z.string().datetime().nullable(),
+    assetScope: z.enum(['hip3_rwa', 'all']),
+    maxEntryDriftPct: z.number().min(0.002).max(0.1),
+    slCooldownMinutes: z.number().int().min(0).max(1440),
+    maxDailyLossUsd: z.number().min(5).max(1_000_000).nullable(),
+    autoPauseOnLeadDrift: z.boolean(),
+    lastAutoPauseReason: z.string().min(1).nullable(),
+  })
+  .strict()
+  .refine((cfg) => cfg.sizingMode !== 'fixed_notional' || cfg.fixedOrderUsd !== null);
+
+export function validatedRiskConfig(patch: Partial<FollowV21Config>, previous?: FollowV21Config) {
+  const parsed = riskSchema.safeParse({ ...(previous ?? DEFAULT_FOLLOW_V21_CONFIG), ...patch });
+  return parsed.success ? parsed.data : null;
 }
 
-export async function readFollowV21Configs(
-  followIds: readonly string[],
-): Promise<Map<string, FollowV21Config>> {
-  const out = new Map<string, FollowV21Config>();
-  if (followIds.length === 0) return out;
+interface Revision {
+  id: string;
+  authorizationRevision: number;
+}
+
+const cfgKey = (row: Revision) => `follow:risk:${row.id}:${row.authorizationRevision}`;
+
+/** Never replace missing, invalid or stale risk settings with execution defaults. */
+export async function readExecutionConfigs(follows: readonly Revision[]) {
+  const result = new Map<string, FollowV21Config>();
+  if (!follows.length) return result;
   try {
-    const values = await redis.mget(...followIds.map(cfgKey));
-    values.forEach((raw, idx) => {
-      const id = followIds[idx];
-      if (!id) return;
-      if (!raw) {
-        out.set(id, { ...DEFAULT_FOLLOW_V21_CONFIG });
-        return;
-      }
+    const raw = await redis.mget(...follows.map(cfgKey));
+    for (const [i, row] of follows.entries()) {
       try {
-        out.set(id, normalizeFollowV21Config(JSON.parse(raw) as Partial<FollowV21Config>));
+        const value = raw[i] ? JSON.parse(raw[i] as string) : null;
+        if (value?.id !== row.id || value.authorizationRevision !== row.authorizationRevision)
+          continue;
+        const parsed = riskSchema.safeParse(value.config);
+        if (parsed.success) result.set(row.id, parsed.data);
       } catch {
-        out.set(id, { ...DEFAULT_FOLLOW_V21_CONFIG });
+        // Bad JSON invalidates only this follow.
       }
-    });
-  } catch (err) {
-    logger.warn({ err: (err as Error).message }, 'follow-config: mget failed');
-    for (const id of followIds) out.set(id, { ...DEFAULT_FOLLOW_V21_CONFIG });
+    }
+  } catch {
+    logger.warn('follow-config: risk store unavailable, new exposure blocked');
   }
-  return out;
+  return result;
 }
 
+export async function persistRiskConfig(row: Revision, config: FollowV21Config) {
+  const value = {
+    id: row.id,
+    authorizationRevision: row.authorizationRevision,
+    config: riskSchema.parse(config),
+  };
+  const stored = await redis.set(cfgKey(row), JSON.stringify(value));
+  if (stored !== 'OK') throw new Error('FOLLOW_RISK_CONFIG_WRITE_FAILED');
+}
+
+/** Engine-only metadata. A delayed write cannot touch another revision's risk. */
 export async function writeFollowV21Config(
-  followId: string,
-  partial: Partial<FollowV21Config>,
-): Promise<FollowV21Config> {
-  const prev = await readFollowV21Config(followId);
-  const next = normalizeFollowV21Config(partial, prev);
-  // Persisted with NO TTL so live risk parameters survive restarts and pauses.
-  await redis.set(cfgKey(followId), JSON.stringify(next));
-  return next;
+  id: string,
+  patch: Partial<Pick<FollowV21Config, 'freshSyncedAt' | 'lastAutoPauseReason'>>,
+  authorizationRevision: number,
+): Promise<void> {
+  const previous = {
+    id,
+    authorizationRevision: patch.lastAutoPauseReason
+      ? authorizationRevision - 1
+      : authorizationRevision,
+  };
+  const config = (await readExecutionConfigs([previous])).get(id);
+  if (!config) throw new Error('FOLLOW_RISK_CONFIG_UNAVAILABLE');
+  await persistRiskConfig({ id, authorizationRevision }, { ...config, ...patch });
 }
 
-export async function markFollowFreshSynced(followId: string): Promise<void> {
-  await writeFollowV21Config(followId, { freshSyncedAt: new Date().toISOString() });
+export async function markFollowFreshSynced(
+  id: string,
+  authorizationRevision: number,
+): Promise<void> {
+  await writeFollowV21Config(
+    id,
+    { freshSyncedAt: new Date().toISOString() },
+    authorizationRevision,
+  );
 }

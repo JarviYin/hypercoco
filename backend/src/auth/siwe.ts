@@ -76,11 +76,12 @@ export function assertSiweMessageShape(
   }
   let uriHost: string | null = null;
   try {
-    uriHost = new URL(msg.uri).host;
+    const uri = new URL(msg.uri);
+    uriHost = production && uri.protocol !== 'https:' ? null : uri.host;
   } catch {
     uriHost = null;
   }
-  if (!uriHost || !allowed.has(uriHost)) {
+  if (!uriHost || uriHost !== msg.domain || !allowed.has(uriHost)) {
     throw new SiweVerifyError('DomainMismatch', 'SIWE uri is not an allowed origin');
   }
   if (production && msg.scheme && msg.scheme.toLowerCase() !== 'https') {
