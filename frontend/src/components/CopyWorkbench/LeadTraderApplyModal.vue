@@ -44,7 +44,7 @@ const resolvedShareLink = computed(() => {
   const origin = ((import.meta.env.VITE_PUBLIC_SITE_URL as string | undefined)?.trim() || (typeof window !== 'undefined' ? window.location.origin : 'https://hypercoco.com')).replace(/\/+$/, '')
   return `${origin}/?ref=${addr}`
 })
-const resolvedBotInviteUrl = computed(() => botInviteUrl.value || `https://t.me/hypercocobot?startgroup=ref_${(profile.value?.address || me.value?.address || 'partner').slice(0, 10)}`)
+const resolvedBotInviteUrl = computed(() => botInviteUrl.value || null)
 const isValidTelegramGroupUrl = (url: string) => /^(https?:\/\/)?t\.me\/[a-zA-Z0-9_+/?=-]{2,}$/i.test(url.trim())
 
 async function loadMyApplication() {
@@ -57,7 +57,7 @@ async function loadMyApplication() {
     appStatus.value = res.status ?? res.profile?.status ?? null
     activeRebatePct.value = res.rebateRatePct ?? res.profile?.rebateRatePct ?? res.stats?.rebateRatePct ?? 50
     if (res.shareUrl) shareUrl.value = res.shareUrl
-    if (res.botInviteUrl) botInviteUrl.value = res.botInviteUrl
+    botInviteUrl.value = res.botInviteUrl ?? null
     if (res.stats) stats.value = res.stats
     if (res.profile) {
       form.telegramGroupUrl = res.telegramGroupUrl || res.profile.telegramGroupUrl || ''
@@ -93,7 +93,7 @@ async function submitApply() {
     appStatus.value = res.status ?? res.profile?.status ?? 'pending'
     activeRebatePct.value = res.rebateRatePct ?? res.profile?.rebateRatePct ?? 50
     if (res.shareUrl) shareUrl.value = res.shareUrl
-    if (res.botInviteUrl) botInviteUrl.value = res.botInviteUrl
+    botInviteUrl.value = res.botInviteUrl ?? null
     recordPartnerApplicationSubmitted(res.profile?.address || me.value?.address || '', appStatus.value, activeRebatePct.value, props.isZh)
     emit('applied')
     void loadMyApplication()
@@ -126,7 +126,7 @@ async function copyShareLink() {
     <div class="la-body">
       <div class="la-value-box">
         <div class="la-val-item"><span class="mono is-accent">{{ activeRebatePct }}%</span><span>{{ isZh ? '群内成员交易手续费返佣（USDC 结算）' : 'Rebate on group trading fees (settled in USDC)' }}</span></div>
-        <div class="la-val-item"><span class="mono is-up">BOT</span><span>{{ isZh ? '通过后拉 @hypercocobot 进群，群内 /long /short 开单' : 'Add @hypercocobot to your group for native /long /short trading' }}</span></div>
+        <div class="la-val-item"><span class="mono is-up">LINK</span><span>{{ isZh ? '通过后获得专属分发链接，群成员绑定即自动归因返佣' : 'Get a dedicated partner link with automatic fee-rebate attribution' }}</span></div>
         <div class="la-val-item"><span class="mono is-ink">0%</span><span>{{ isZh ? '平台不抽走用户盈利，非托管直连 Hyperliquid' : 'Zero profit-share taken; 100% non-custodial Hyperliquid' }}</span></div>
       </div>
 
@@ -141,8 +141,8 @@ async function copyShareLink() {
           <p v-if="form.telegramGroupUrl" class="la-status-sub mono">{{ form.telegramGroupUrl }}</p>
         </div>
         <div v-else-if="appStatus === 'approved'" class="la-status la-status--approved">
-          <div class="la-status-head"><CodeBadge label="STATUS" :value="isZh ? '已通过' : 'APPROVED'" tone="up" /><span>{{ isZh ? `已激活 ${activeRebatePct}% 群主返佣 · 可立即拉机器人进群` : `Active ${activeRebatePct}% partner rebate · ready to add bot to group` }}</span></div>
-          <div class="la-approved-actions"><a :href="resolvedBotInviteUrl" target="_blank" rel="noopener noreferrer" class="bot-invite-btn">{{ isZh ? '一键拉 @hypercocobot 进群 →' : 'Add @hypercocobot to Group →' }}</a></div>
+          <div class="la-status-head"><CodeBadge label="STATUS" :value="isZh ? '已通过' : 'APPROVED'" tone="up" /><span>{{ isZh ? `已激活 ${activeRebatePct}% 群主返佣 · 复制下方专属链接即可开始分发` : `Active ${activeRebatePct}% partner rebate · share your referral link below` }}</span></div>
+          <div v-if="resolvedBotInviteUrl" class="la-approved-actions"><a :href="resolvedBotInviteUrl" target="_blank" rel="noopener noreferrer" class="bot-invite-btn">{{ isZh ? '一键拉机器人进群 →' : 'Add Bot to Group →' }}</a></div>
         </div>
         <div v-else-if="appStatus === 'rejected'" class="la-status la-status--rejected">
           <div class="la-status-head"><CodeBadge label="STATUS" :value="isZh ? '未通过' : 'REJECTED'" tone="down" /><span>{{ isZh ? '本次申请未通过，可修改群信息后重新提交' : 'Application rejected — update your details and resubmit' }}</span></div>

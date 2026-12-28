@@ -134,18 +134,19 @@ async function executeLive(plan: TradePlan, hooks?: OpeningHooks): Promise<Execu
       agentKmsKeyId: true,
     },
   });
+  const baseWeb = env.PUBLIC_WEB_URL?.replace(/\/+$/, '');
+  const onboardUrl = baseWeb ? `${baseWeb}/onboard` : '/onboard';
   if (!user || !user.agentApprovedAt) {
     throw new ExecutorError(
       'AGENT_NOT_APPROVED',
-      'Agent Wallet 未授权。请去 hypercoco.com/onboard 完成 approveAgent。',
+      `Agent Wallet 未授权。请去 ${onboardUrl} 完成 approveAgent。`,
     );
   }
-  // Builder-fee approval is MANDATORY for OPENS (product decision 2026-06-06):
-  // routing new exposure via HyperCoco without it earns us zero revenue. The user
-  // must sign approveBuilderFee once (hypercoco.com/onboard) before any opening
-  // order (TG / copy / AI all flow through here). CLOSES are always allowed — we
-  // never trap a user in a position they can't exit via us. This doesn't affect
-  // their ability to trade directly on app.hyperliquid.xyz, only our flow.
+  // Builder-fee approval is MANDATORY for OPENS: routing new exposure via
+  // HyperCoco requires a one-time approveBuilderFee signature (/onboard) before
+  // any opening order. CLOSES are always allowed — we never trap a user in a
+  // position they can't exit via us. This doesn't affect their ability to trade
+  // directly on app.hyperliquid.xyz, only our flow.
   const dbBuilderSufficient =
     user.builderApproved &&
     (user.builderMaxFeeBps == null || user.builderMaxFeeBps >= env.HYPERCOCO_BUILDER_FEE_BPS);
@@ -164,7 +165,7 @@ async function executeLive(plan: TradePlan, hooks?: OpeningHooks): Promise<Execu
     } else {
       throw new ExecutorError(
         'BUILDER_NOT_APPROVED',
-        `需先完成 builder fee 授权才能通过 HyperCoco 开仓（一次性签名，${(env.HYPERCOCO_BUILDER_FEE_BPS / 100).toFixed(2).replace(/\.?0+$/, '')}% 手续费）。去 hypercoco.com/onboard 走完授权即可。`,
+        `需先完成 builder fee 授权才能通过 HyperCoco 开仓（一次性签名，${(env.HYPERCOCO_BUILDER_FEE_BPS / 100).toFixed(2).replace(/\.?0+$/, '')}% 手续费）。去 ${onboardUrl} 走完授权即可。`,
       );
     }
   }
@@ -223,7 +224,7 @@ async function executeLive(plan: TradePlan, hooks?: OpeningHooks): Promise<Execu
       const reason = onChain.expired ? '已过期（90 天默认有效期）' : '未在链上生效（可能已被清除）';
       throw new ExecutorError(
         'AGENT_NOT_REGISTERED',
-        `Hyperliquid 已不识别你的 Agent Wallet 授权（${reason}）。请重新去 hypercoco.com/onboard 走一次 Agent 授权签名即可恢复（资金与仓位不受影响）；如需立即平仓，可暂时直接去 app.hyperliquid.xyz 操作。本次没有发送任何订单。`,
+        `Hyperliquid 已不识别你的 Agent Wallet 授权（${reason}）。请重新去 ${onboardUrl} 走一次 Agent 授权签名即可恢复（资金与仓位不受影响）；如需立即平仓，可暂时直接去 app.hyperliquid.xyz 操作。本次没有发送任何订单。`,
       );
     }
   }
@@ -559,7 +560,9 @@ function extractFilledSize(res: unknown): number {
 function agentNotRegisteredMessage(raw: string): string {
   const failing = raw.match(/0x[a-fA-F0-9]{40}/)?.[0] ?? '';
   const who = failing ? ` ${failing}` : '';
-  return `Hyperliquid 已不识别执行钱包${who}：Agent Wallet 授权已过期或失效（HL 默认 90 天有效期，或账户曾无资金导致授权被清除）。请重新去 hypercoco.com/onboard 完成一次 Agent 授权签名即可恢复（资金与仓位不受影响）；如需立即平仓，可暂时直接去 app.hyperliquid.xyz 操作。本次没有发送任何订单。`;
+  const baseWeb = env.PUBLIC_WEB_URL?.replace(/\/+$/, '');
+  const onboardUrl = baseWeb ? `${baseWeb}/onboard` : '/onboard';
+  return `Hyperliquid 已不识别执行钱包${who}：Agent Wallet 授权已过期或失效（HL 默认 90 天有效期，或账户曾无资金导致授权被清除）。请重新去 ${onboardUrl} 完成一次 Agent 授权签名即可恢复（资金与仓位不受影响）；如需立即平仓，可暂时直接去 app.hyperliquid.xyz 操作。本次没有发送任何订单。`;
 }
 
 function extractOid(res: unknown): number | undefined {

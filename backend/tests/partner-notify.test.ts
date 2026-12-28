@@ -53,8 +53,8 @@ describe('partner-notify', () => {
     mocks.alertAdmins.mockResolvedValue(undefined);
     mocks.sendMessage.mockResolvedValue(true);
     mocks.buildPartnerLinks.mockResolvedValue({
-      shareUrl: 'https://hypercoco.com/?ref=alpha',
-      botInviteUrl: 'https://t.me/hypercocobot?startgroup=ref_alpha',
+      shareUrl: 'https://example.invalid/?ref=alpha',
+      botInviteUrl: null,
     });
   });
 

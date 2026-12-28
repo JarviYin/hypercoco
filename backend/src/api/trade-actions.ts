@@ -166,9 +166,11 @@ async function userExchange(address: string) {
     },
   });
   if (!user?.agentApprovedAt || !user.agentKmsKeyId) {
+    const base = env.PUBLIC_WEB_URL?.replace(/\/+$/, '');
+    const onboardUrl = base ? `${base}/onboard` : '/onboard';
     throw new TradeActionError(
       'AGENT_NOT_APPROVED',
-      'Trading isn’t enabled yet. Finish “Enable trading” on hypercoco.com/onboard, then try again.',
+      `Trading isn’t enabled yet. Finish “Enable trading” on ${onboardUrl}, then try again.`,
     );
   }
   const key = await loadAndUpgradeAgentKey({
@@ -211,7 +213,9 @@ function humanizeHlError(msg: string, isBuilderDexOrder = false): string {
     return 'Hyperliquid 账户尚未入金。请先完成入金并等待到账，再启用真实交易。';
   }
   if (msg.includes('does not exist')) {
-    return 'Hyperliquid 已不识别执行钱包：Agent Wallet 授权已过期或失效。请重新去 hypercoco.com/onboard 完成 Agent 授权签名后重试（资金与仓位不受影响）。';
+    const base = env.PUBLIC_WEB_URL?.replace(/\/+$/, '');
+    const onboardUrl = base ? `${base}/onboard` : '/onboard';
+    return `Hyperliquid 已不识别执行钱包：Agent Wallet 授权已过期或失效。请重新去 ${onboardUrl} 完成 Agent 授权签名后重试（资金与仓位不受影响）。`;
   }
   if (msg.includes('Insufficient margin')) {
     if (isBuilderDexOrder) {
@@ -347,9 +351,11 @@ export async function tradeActionRoutes(app: FastifyInstance): Promise<void> {
           }
         }
         if (hasOpen && policy && !approved) {
+          const base = env.PUBLIC_WEB_URL?.replace(/\/+$/, '');
+          const onboardUrl = base ? `${base}/onboard` : '/onboard';
           throw new TradeActionError(
             'BUILDER_NOT_APPROVED',
-            `需先完成手续费授权才能通过 HyperCoco 开仓（一次性签名，${(env.HYPERCOCO_BUILDER_FEE_BPS / 100).toFixed(2).replace(/\.?0+$/, '')}%）。去 hypercoco.com/onboard 点「签署手续费授权」即可，平仓不受影响。`,
+            `需先完成手续费授权才能通过 HyperCoco 开仓（一次性签名，${(env.HYPERCOCO_BUILDER_FEE_BPS / 100).toFixed(2).replace(/\.?0+$/, '')}%）。去 ${onboardUrl} 点「签署手续费授权」即可，平仓不受影响。`,
           );
         }
         const prepared = await prepareManualExecution({

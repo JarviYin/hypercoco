@@ -319,10 +319,11 @@ export async function planTrade(
   }
   if (marginUsed > availableCollateral) {
     blocked = true;
+    const webUrl = env.PUBLIC_WEB_URL?.replace(/\/+$/, '') || '/trade';
     warnings.push({
       code: 'INSUFFICIENT_MARGIN',
       message: meta.dex
-        ? `美股（${meta.dex}）可用保证金 $${availableCollateral.toFixed(2)}，本单需要 $${marginUsed.toFixed(2)}。请减小仓位、降低杠杆或先充值；若你的账户是标准（非统一）模式且资金在合约主账户，去 hypercoco.com 打开该标的下单面板会自动划转（统一账户无需也无法划转）。`
+        ? `美股（${meta.dex}）可用保证金 $${availableCollateral.toFixed(2)}，本单需要 $${marginUsed.toFixed(2)}。请减小仓位、降低杠杆或先充值；若你的账户是标准（非统一）模式且资金在合约主账户，去 ${webUrl} 打开该标的下单面板会自动划转（统一账户无需也无法划转）。`
         : `可用保证金 $${availableCollateral.toFixed(2)}，本单需要 $${marginUsed.toFixed(2)}。请减小仓位、降低杠杆或先充值。`,
     });
   }

@@ -194,13 +194,17 @@ export function readinessBlockers(readiness: LiveReadiness): string[] {
 }
 
 /** Turn blocker codes into a short, actionable sentence for user-facing messages. */
-export function describeReadinessBlockers(blockers: string[]): string {
+export function describeReadinessBlockers(
+  blockers: string[],
+  webUrl: string = env.PUBLIC_WEB_URL,
+): string {
+  const base = webUrl?.replace(/\/+$/, '');
+  const onboardUrl = base ? `${base}/onboard` : '/onboard';
   const descriptions: Record<string, string> = {
     ACCOUNT_NOT_FUNDED: 'Hyperliquid 账户未入金',
     AGENT_NOT_APPROVED: 'Agent Wallet 未授权',
-    AGENT_AUTH_EXPIRED: 'Agent 授权已过期（需重新去 hypercoco.com/onboard 签名一次）',
-    AGENT_AUTH_MISSING:
-      'Agent 授权未在 Hyperliquid 链上生效（需重新去 hypercoco.com/onboard 签名一次）',
+    AGENT_AUTH_EXPIRED: `Agent 授权已过期（需重新去 ${onboardUrl} 签名一次）`,
+    AGENT_AUTH_MISSING: `Agent 授权未在 Hyperliquid 链上生效（需重新去 ${onboardUrl} 签名一次）`,
     BUILDER_NOT_APPROVED: 'Builder 手续费授权未完成',
     LIVE_EXECUTOR_DISABLED: '真实执行器未启用',
     EXECUTION_RECONCILIATION_DISABLED: '执行对账服务未就绪',

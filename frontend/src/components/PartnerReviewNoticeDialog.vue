@@ -68,9 +68,13 @@ function goPartnerModal() {
             <strong>{{ notice.groupName }}</strong>
             <p>
               {{
-                isZh
-                  ? `您的群主申请已审核通过，现享 ${notice.rebateRatePct}% 手续费返佣（USDC 结算）。拉 @hypercocobot 进群并发送 /bindgroup 即可开始赚取分成。`
-                  : `Your application is approved with ${notice.rebateRatePct}% fee rebate (settled in USDC). Add @hypercocobot to your group and run /bindgroup to start earning.`
+                notice.botInviteUrl
+                  ? isZh
+                    ? `您的群主申请已审核通过，现享 ${notice.rebateRatePct}% 手续费返佣（USDC 结算）。邀请机器人进群或分享专属链接即可开始赚取分成。`
+                    : `Your application is approved with ${notice.rebateRatePct}% fee rebate (settled in USDC). Invite the bot to your group or share your referral link to start earning.`
+                  : isZh
+                    ? `您的群主申请已审核通过，现享 ${notice.rebateRatePct}% 手续费返佣（USDC 结算）。复制您的专属分发链接分享到群组即可开始赚取分成。`
+                    : `Your application is approved with ${notice.rebateRatePct}% fee rebate (settled in USDC). Share your referral link with your group to start earning.`
               }}
             </p>
           </div>
@@ -109,12 +113,13 @@ function goPartnerModal() {
 
       <div v-if="notice.kind !== 'rejected'" class="pn-actions">
         <a
+          v-if="notice.botInviteUrl"
           class="pn-btn primary"
           :href="notice.botInviteUrl"
           target="_blank"
           rel="noopener noreferrer"
         >
-          {{ isZh ? '一键拉 @hypercocobot 进群 →' : 'Add @hypercocobot to Group →' }}
+          {{ isZh ? '一键拉机器人进群 →' : 'Add Bot to Group →' }}
         </a>
         <div class="pn-sub-actions">
           <el-button size="small" @click="copyShare">

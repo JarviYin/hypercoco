@@ -118,9 +118,12 @@ describe('live reconciliation readiness', () => {
   });
 
   it('turns blocker codes into actionable sentences', () => {
-    expect(describeReadinessBlockers(['AGENT_AUTH_EXPIRED', 'BUILDER_NOT_APPROVED'])).toContain(
-      'hypercoco.com/onboard',
-    );
+    expect(
+      describeReadinessBlockers(
+        ['AGENT_AUTH_EXPIRED', 'BUILDER_NOT_APPROVED'],
+        'https://selfhost.example.test',
+      ),
+    ).toContain('https://selfhost.example.test/onboard');
     expect(describeReadinessBlockers(['SOME_FUTURE_CODE'])).toBe('SOME_FUTURE_CODE');
   });
 });

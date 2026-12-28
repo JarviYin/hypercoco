@@ -120,15 +120,16 @@ function hydrateProfile(raw: Partial<LeadTraderProfile> & { address: string }): 
 
 export async function buildPartnerLinks(address: string): Promise<{
   shareUrl: string;
-  botInviteUrl: string;
+  botInviteUrl: string | null;
 }> {
   const addr = address.toLowerCase();
-  const webBase = env.PUBLIC_WEB_URL.replace(/\/$/, '');
+  const webBase = env.PUBLIC_WEB_URL.replace(/\/+$/, '');
   const refCode = await getOrCreateReferralCode(addr).catch(() => null);
   const refParam = refCode ?? addr;
+  const botUsername = env.TELEGRAM_BOT_USERNAME?.replace(/^@+/, '').trim();
   return {
     shareUrl: `${webBase}/?ref=${refParam}`,
-    botInviteUrl: `https://t.me/hypercocobot?startgroup=ref_${refParam}`,
+    botInviteUrl: botUsername ? `https://t.me/${botUsername}?startgroup=ref_${refParam}` : null,
   };
 }
 
@@ -249,7 +250,7 @@ export async function applyAsLeadTrader(
   status: PartnerApplicationStatus;
   rebateRatePct: number;
   shareUrl: string;
-  botInviteUrl: string;
+  botInviteUrl: string | null;
 }> {
   const addr = address.toLowerCase();
   const prev = await readLeadProfile(addr);

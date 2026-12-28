@@ -19,24 +19,24 @@ function shortAddr(addr: string): string {
  */
 export async function notifyAdminsOfPartnerApplication(profile: LeadTraderProfile): Promise<void> {
   try {
-    const baseWeb = env.PUBLIC_WEB_URL.replace(/\/$/, '');
+    const baseWeb = env.PUBLIC_WEB_URL.replace(/\/+$/, '');
     const adminUrl = `${baseWeb}/admin`;
-    const statusLabel = profile.status === 'approved' ? '已通过群主更新信息' : '待审核新申请';
+    const statusLabel = profile.status === 'approved' ? 'profile updated' : 'pending review';
     const lines = [
-      `🔔 *TG 群主合作申请（${statusLabel}）*`,
-      `• 群名称：${profile.telegramGroupName || profile.displayName || '未填'}`,
-      `• 群链接：${profile.telegramGroupUrl || '未填'}`,
-      profile.telegramHandle ? `• 群主 TG：${profile.telegramHandle}` : null,
-      profile.estimatedMembers ? `• 预估群人数：${profile.estimatedMembers}` : null,
-      `• 钱包：\`${shortAddr(profile.address)}\``,
-      `• 申请返佣：${profile.rebateRatePct}%（基础 ${env.HYPERCOCO_BUILDER_FEE_BPS}bps）`,
-      profile.bio ? `• 备注：${profile.bio.slice(0, 140)}` : null,
+      `🔔 *Partner Application (${statusLabel})*`,
+      `• Group: ${profile.telegramGroupName || profile.displayName || 'N/A'}`,
+      `• Group URL: ${profile.telegramGroupUrl || 'N/A'}`,
+      profile.telegramHandle ? `• Owner Telegram: ${profile.telegramHandle}` : null,
+      profile.estimatedMembers ? `• Est. members: ${profile.estimatedMembers}` : null,
+      `• Wallet: \`${shortAddr(profile.address)}\``,
+      `• Rebate rate: ${profile.rebateRatePct}% (base ${env.HYPERCOCO_BUILDER_FEE_BPS}bps)`,
+      profile.bio ? `• Notes: ${profile.bio.slice(0, 140)}` : null,
       '',
-      `👉 前往审核：${adminUrl}`,
+      `👉 Review in admin panel: ${adminUrl}`,
     ].filter((x): x is string => Boolean(x));
 
     await alertAdmins(lines.join('\n'), {
-      buttons: [[{ text: '🔗 打开 Admin 审核', url: adminUrl }]],
+      buttons: [[{ text: '🔗 Open Admin Review', url: adminUrl }]],
     });
   } catch (err) {
     logger.warn({ err: (err as Error).message }, 'partner-notify: admin alert failed');

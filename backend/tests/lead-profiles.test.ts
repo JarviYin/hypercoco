@@ -61,9 +61,11 @@ import { adminRoutes } from '../src/api/admin.js';
 import { leadsRoutes } from '../src/api/leads.js';
 import {
   bindTelegramGroupChat,
+  buildPartnerLinks,
   getApprovedPartnerByGroupChat,
   getPartnerRebateRate,
 } from '../src/leads/lead-profiles.js';
+import { env } from '../src/lib/env.js';
 
 describe('TG group owner partner onboarding, admin review & 50% rebate', () => {
   beforeEach(() => {
@@ -106,7 +108,19 @@ describe('TG group owner partner onboarding, admin review & 50% rebate', () => {
     const applied = applyRes.json();
     expect(applied.status).toBe('pending');
     expect(applied.rebateRatePct).toBe(50);
-    expect(applied.botInviteUrl).toBe('https://t.me/hypercocobot?startgroup=ref_ALPHA50');
+    expect(applied.botInviteUrl).toBeNull();
+
+    // When TELEGRAM_BOT_USERNAME is configured, buildPartnerLinks emits a bot invite URL
+    const prevBotUsername = env.TELEGRAM_BOT_USERNAME;
+    try {
+      env.TELEGRAM_BOT_USERNAME = 'example_oss_bot';
+      const configuredLinks = await buildPartnerLinks(LEAD_ADDR);
+      expect(configuredLinks.botInviteUrl).toBe(
+        'https://t.me/example_oss_bot?startgroup=ref_ALPHA50',
+      );
+    } finally {
+      env.TELEGRAM_BOT_USERNAME = prevBotUsername;
+    }
     expect(applied.profile).toMatchObject({
       address: LEAD_ADDR,
       telegramGroupUrl: 'https://t.me/nvda_alpha_lounge',

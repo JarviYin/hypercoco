@@ -13,6 +13,7 @@ import CodeBadge from '@/components/Terminal/CodeBadge.vue'
 import ShareCardModal from '@/components/ShareCardModal.vue'
 import TraderNoteModal from '@/components/CopyWorkbench/TraderNoteModal.vue'
 import type { ShareCardPayload } from '@/utils/shareCard'
+import { getPublicSiteHost } from '@/utils/pageMeta'
 import { copyToClipboard, fmtHoldTime, fmtPf, fmtSharpe } from '@/utils/format'
 import { simulateCopySizing } from '@/utils/copySizing'
 import {
@@ -197,7 +198,7 @@ async function shareTraderLink(addr: string) {
     ],
     tags: tr?.rwaTopCoins?.length ? tr.rwaTopCoins.slice(0, 4).map((c) => c.replace(/^xyz:/i, '')) : ['US STOCKS', 'OIL & GOLD'],
     url: `${siteOrigin}/?${params.toString()}`,
-    displayUrl: 'hypercoco.com',
+    displayUrl: getPublicSiteHost(),
     shareText: isZh.value ? `在 HyperCoco 发现链上美股/大宗高手 ${name}（30D 跟单收益 ${formatSignedPct(roi)}），支持一键非托管跟单：` : `Check out ${name} on HyperCoco On-Chain Finance (${formatSignedPct(roi)} 30D copy ROI) — copy-trade US Stocks, Oil & Gold:`,
   }
   shareModalOpen.value = true

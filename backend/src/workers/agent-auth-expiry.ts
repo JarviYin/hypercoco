@@ -1,6 +1,7 @@
 import { onChainAgentStatus } from '../hyperliquid/info.js';
 import { alertAdmins } from '../lib/admin-alert.js';
 import { prisma } from '../lib/db.js';
+import { env } from '../lib/env.js';
 import { logger } from '../lib/logger.js';
 import { redis } from '../lib/redis.js';
 import { isTelegramNotifyConfigured, sendTelegramMessage } from '../lib/telegram-notify.js';
@@ -10,9 +11,9 @@ export type Locale = 'zh' | 'en';
 function resolveLocale(raw?: string | null): Locale {
   return String(raw ?? '')
     .toLowerCase()
-    .startsWith('en')
-    ? 'en'
-    : 'zh';
+    .startsWith('zh')
+    ? 'zh'
+    : 'en';
 }
 
 /**
@@ -29,7 +30,7 @@ function resolveLocale(raw?: string | null): Locale {
  *   - already expired/missing → re-nudge every 3 days until they re-approve.
  *   - aggregated count alert to admins (once/day) when expired users exist.
  *
- * Re-approval is a one-signature action at hypercoco.com/onboard; funds and
+ * Re-approval is a one-signature action at /onboard; funds and
  * positions are untouched. Deduped per (user, authorization epoch, threshold)
  * in Redis, so re-approval resets the reminder cycle. Read-only at the
  * exchange: one weight-20 extraAgents info call per TG-bound approved user
@@ -37,7 +38,7 @@ function resolveLocale(raw?: string | null): Locale {
  * past ~1k users). Ticks hourly; sends only at the target UTC hour.
  */
 
-const TARGET_UTC_HOUR = 2; // Beijing 10:00
+const TARGET_UTC_HOUR = 2; // 02:00 UTC daily reminder window
 const DAY_MS = 86_400_000;
 const REMIND_THRESHOLDS_DAYS = [7, 3, 1] as const;
 const FLAG_TTL_SECONDS = 200 * 86_400; // outlives any single authorization epoch
@@ -55,15 +56,22 @@ export function reminderThreshold(daysLeft: number): number | null {
   return null;
 }
 
-export function agentAuthReminderMessage(locale: Locale, daysLeft: number | null): string {
+export function agentAuthReminderMessage(
+  locale: Locale,
+  daysLeft: number | null,
+  webUrl: string = env.PUBLIC_WEB_URL,
+): string {
+  const base = webUrl?.replace(/\/+$/, '');
+  const onboardUrl = base ? `${base}/onboard` : '/onboard';
+  const onboardLabel = onboardUrl.replace(/^https?:\/\//i, '');
   if (daysLeft == null || daysLeft <= 0) {
     return locale === 'zh'
-      ? '⚠️ *Agent 授权已失效*\n你的 HyperCoco Agent Wallet 授权在 Hyperliquid 上已过期或被清除，目前无法通过 HyperCoco 下单。\n\n👉 打开 [hypercoco.com/onboard](https://hypercoco.com/onboard) 重新完成一次「启用交易」签名即可恢复（资金与仓位不受影响）。'
-      : '⚠️ *Agent authorization inactive*\nYour HyperCoco Agent Wallet authorization has expired or been removed on Hyperliquid, so orders can no longer be placed through HyperCoco.\n\n👉 Re-sign "Enable trading" at [hypercoco.com/onboard](https://hypercoco.com/onboard) to restore it (funds and positions are unaffected).';
+      ? `⚠️ *Agent 授权已失效*\n你的 HyperCoco Agent Wallet 授权在 Hyperliquid 上已过期或被清除，目前无法通过 HyperCoco 下单。\n\n👉 打开 [${onboardLabel}](${onboardUrl}) 重新完成一次「启用交易」签名即可恢复（资金与仓位不受影响）。`
+      : `⚠️ *Agent authorization inactive*\nYour HyperCoco Agent Wallet authorization has expired or been removed on Hyperliquid, so orders can no longer be placed through HyperCoco.\n\n👉 Re-sign "Enable trading" at [${onboardLabel}](${onboardUrl}) to restore it (funds and positions are unaffected).`;
   }
   return locale === 'zh'
-    ? `⏰ *Agent 授权即将到期（剩 ${daysLeft} 天）*\n到期后你将无法通过 HyperCoco 下单。\n\n👉 现在去 [hypercoco.com/onboard](https://hypercoco.com/onboard) 重新签名一次即可续期，避免交易中断。`
-    : `⏰ *Agent authorization expires in ${daysLeft}d*\nAfter that you won't be able to place orders through HyperCoco.\n\n👉 Re-sign now at [hypercoco.com/onboard](https://hypercoco.com/onboard) to renew and avoid trading downtime.`;
+    ? `⏰ *Agent 授权即将到期（剩 ${daysLeft} 天）*\n到期后你将无法通过 HyperCoco 下单。\n\n👉 现在去 [${onboardLabel}](${onboardUrl}) 重新签名一次即可续期，避免交易中断。`
+    : `⏰ *Agent authorization expires in ${daysLeft}d*\nAfter that you won't be able to place orders through HyperCoco.\n\n👉 Re-sign now at [${onboardLabel}](${onboardUrl}) to renew and avoid trading downtime.`;
 }
 
 export async function runAgentAuthExpiryReminder(): Promise<void> {
@@ -124,8 +132,10 @@ export async function runAgentAuthExpiryReminder(): Promise<void> {
     logger.info({ reminded, expiredNotified }, 'agent-auth-expiry: notifications sent');
   }
   if (expiredNotified > 0) {
+    const base = env.PUBLIC_WEB_URL?.replace(/\/+$/, '');
+    const onboardUrl = base ? `${base}/onboard` : '/onboard';
     await alertAdmins(
-      `⚠️ *Agent 授权失效*：${expiredNotified} 位用户已收到重新授权提醒（无法通过 HyperCoco 下单，需去 hypercoco.com/onboard 重签一次）。`,
+      `⚠️ *Agent authorization expired*: notified ${expiredNotified} user(s) to re-approve their Agent Wallet at ${onboardUrl}.`,
       {
         dedupeKey: `agentexp-admin:${now.toISOString().slice(0, 10)}`,
         dedupeTtlSec: 48 * 3600,

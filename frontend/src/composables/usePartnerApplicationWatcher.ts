@@ -14,7 +14,7 @@ export interface PartnerReviewNotice {
   telegramGroupUrl: string
   reviewNote: string | null
   shareUrl: string
-  botInviteUrl: string
+  botInviteUrl: string | null
 }
 
 interface StoredPartnerState {
@@ -153,7 +153,7 @@ export function usePartnerApplicationWatcher() {
         (typeof window !== 'undefined' ? window.location.origin : 'https://hypercoco.com')
       ).replace(/\/+$/, '')
       const shareUrl = res.shareUrl || `${siteOrigin}/?ref=${addr}`
-      const botInviteUrl = res.botInviteUrl || `https://t.me/hypercocobot?startgroup=ref_${addr.slice(0, 10)}`
+      const botInviteUrl = res.botInviteUrl ?? null
       const reviewNote = res.profile?.reviewNote ?? null
 
       const statusChanged = prev.status !== status

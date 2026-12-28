@@ -152,10 +152,10 @@ export async function runFillSync(): Promise<{ users: number; fills: number }> {
       { builderApprovedFills },
       'fill-sync: builder-approved users had fills but ZERO carried builderFee — check HL builderFee field / pipeline',
     );
-    // The canary detected the exact failure that blanks the revenue dashboard;
-    // a log line alone goes unread. Ping admins (once/day — it re-checks every tick).
+    // Alert operators (once/day — it re-checks every tick) if builder-approved
+    // fills stop carrying a builderFee field.
     await alertAdmins(
-      `🔴 *营收金丝雀报警*\nbuilder-approved 用户有 ${builderApprovedFills} 笔成交，但**零** builderFee。\nHL builderFee 字段可能变了/管道断了 — 营收看板会归零，立即查 fill-sync。`,
+      `🔴 *Fill-sync builder fee alert*\nObserved ${builderApprovedFills} fill(s) for builder-approved users, but 0 carried a builderFee field.\nCheck the Hyperliquid fill payload format and fill-sync pipeline.`,
       {
         dedupeKey: `fill-sync-zero-fee:${new Date().toISOString().slice(0, 10)}`,
         dedupeTtlSec: 86400,

@@ -429,7 +429,7 @@ async function blockManagedCloseLease(
  * Single-flight wrapper. A Redis `SET NX` lock guarantees only ONE tick runs at
  * a time across: a slow tick overlapping the next scheduled tick, a rolling
  * deploy briefly running two replicas (double-fire guard on real orders), and a
- * manual scripts/run-copy-tick.ts colliding with the in-process scheduler.
+ * manual copy-engine invocation colliding with the in-process scheduler.
  */
 export async function runCopyEngine(): Promise<void> {
   const lockToken = `${process.pid}-${Date.now()}`;

@@ -59,6 +59,11 @@ export const envSchema = z
 
     // Optional lightweight Telegram notifications (alertAdmins / copy-trade DMs)
     TELEGRAM_BOT_TOKEN: optionalString,
+    TELEGRAM_BOT_USERNAME: z.preprocess((v) => {
+      if (typeof v !== 'string') return undefined;
+      const cleaned = v.trim().replace(/^@+/, '');
+      return cleaned.length > 0 ? cleaned : undefined;
+    }, z.string().optional()),
 
     // Web & CORS
     PUBLIC_WEB_URL: z.string().url().default('https://hypercoco.com'),
